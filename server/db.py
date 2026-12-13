@@ -1,0 +1,1189 @@
+"""SQLite WAL persistence, atomic job leasing, and cluster state queries."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from .config import DB_PATH, QUEUE_PRIORITY, ensure_directories
+
+ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT")
+TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
+
+
+def _connect() -> sqlite3.Connection:
+    ensure_directories()
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    conn = _connect()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    """Create schema if missing and seed job IDs starting at 1001."""
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS workers (
+                worker_id TEXT PRIMARY KEY,
+                hostname TEXT NOT NULL,
+                ip_address TEXT NOT NULL,
+                os_info TEXT NOT NULL DEFAULT 'Windows',
+                cpu_cores INTEGER NOT NULL,
+                total_ram_gb REAL NOT NULL,
+                free_ram_gb REAL NOT NULL DEFAULT 0.0,
+                scratch_root TEXT NOT NULL DEFAULT '',
+                scratch_free_gb REAL NOT NULL DEFAULT 0.0,
+                solvers_json TEXT NOT NULL DEFAULT '{}',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'ONLINE',
+                allocated_cores INTEGER NOT NULL DEFAULT 0,
+                allocated_ram_gb REAL NOT NULL DEFAULT 0.0,
+                last_heartbeat REAL NOT NULL,
+                registered_at REAL NOT NULL,
+                cleaned_jobs_count INTEGER NOT NULL DEFAULT 0,
+                last_cleanup_path TEXT NOT NULL DEFAULT '',
+                last_cleanup_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_name TEXT NOT NULL,
+                submit_user TEXT NOT NULL,
+                operator_host TEXT NOT NULL DEFAULT '',
+                operator_dir TEXT NOT NULL DEFAULT '',
+                submit_mode TEXT NOT NULL DEFAULT 'upload',
+                queue TEXT NOT NULL DEFAULT 'normal',
+                priority INTEGER NOT NULL DEFAULT 50,
+                solver TEXT NOT NULL,
+                solver_mode TEXT NOT NULL DEFAULT 'auto',
+                entry_file TEXT NOT NULL,
+                extra_args TEXT NOT NULL DEFAULT '',
+                req_cores INTEGER NOT NULL DEFAULT 2,
+                req_ram_gb REAL NOT NULL DEFAULT 4.0,
+                target_host TEXT NOT NULL DEFAULT '',
+                return_mode TEXT NOT NULL DEFAULT 'outputs_only',
+                timeout_sec INTEGER NOT NULL DEFAULT 3600,
+                status TEXT NOT NULL DEFAULT 'QUEUED',
+                return_status TEXT NOT NULL DEFAULT 'PENDING',
+                assigned_worker_id TEXT,
+                assigned_worker_host TEXT,
+                input_zip_path TEXT NOT NULL DEFAULT '',
+                input_manifest_json TEXT NOT NULL DEFAULT '{}',
+                result_zip_path TEXT NOT NULL DEFAULT '',
+                returned_files_json TEXT NOT NULL DEFAULT '[]',
+                exit_code INTEGER,
+                error_message TEXT NOT NULL DEFAULT '',
+                cleanup_verified INTEGER NOT NULL DEFAULT 0,
+                cleanup_detail TEXT NOT NULL DEFAULT '',
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                dispatched_at REAL,
+                started_at REAL,
+                finished_at REAL,
+                returned_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS job_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                ts REAL NOT NULL,
+                stream TEXT NOT NULL DEFAULT 'stdout',
+                line TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS job_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                ts REAL NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                api_token TEXT NOT NULL UNIQUE,
+                default_operator_host TEXT NOT NULL DEFAULT '',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_login_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_status_prio ON jobs(status, priority DESC, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs(job_id, id);
+            CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            """
+        )
+        # Seed job_id sequence to start at 1001 for an authentic LSF look
+        row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone()
+        if row is None:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('jobs', 1000)")
+        elif row["seq"] < 1000:
+            conn.execute("UPDATE sqlite_sequence SET seq = 1000 WHERE name='jobs'")
+
+        # Seed default admin account if users table is empty
+        user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+        if user_cnt == 0:
+            from .auth import generate_api_token, hash_password
+
+            admin_user = os.environ.get("JOBQUEUE_ADMIN_USER", "admin").strip() or "admin"
+            admin_pass = os.environ.get("JOBQUEUE_ADMIN_PASS", "admin123")
+            conn.execute(
+                """
+                INSERT INTO users (
+                    username, display_name, password_hash, role, api_token,
+                    default_operator_host, is_active, created_at
+                ) VALUES (?, ?, ?, 'admin', ?, '', 1, ?)
+                """,
+                (admin_user, "系统管理员", hash_password(admin_pass), generate_api_token(), time.time()),
+            )
+
+
+def _decode_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["solvers"] = json.loads(d.pop("solvers_json") or "{}")
+    d["tags"] = json.loads(d.pop("tags_json") or "[]")
+    return d
+
+
+def _decode_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["input_manifest"] = json.loads(d.pop("input_manifest_json") or "{}")
+    d["returned_files"] = json.loads(d.pop("returned_files_json") or "[]")
+    d["cleanup_verified"] = bool(d["cleanup_verified"])
+    d["cancel_requested"] = bool(d["cancel_requested"])
+    return d
+
+
+def recompute_worker_allocations(conn: sqlite3.Connection, worker_id: str | None = None) -> None:
+    """Recompute worker allocated_cores and allocated_ram_gb from active jobs to prevent drift."""
+    if worker_id:
+        worker_ids = [worker_id]
+    else:
+        worker_ids = [r["worker_id"] for r in conn.execute("SELECT worker_id FROM workers").fetchall()]
+
+    for wid in worker_ids:
+        agg = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(req_cores), 0) AS cores,
+                COALESCE(SUM(req_ram_gb), 0.0) AS ram
+            FROM jobs
+            WHERE assigned_worker_id = ?
+              AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT')
+            """,
+            (wid,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE workers SET allocated_cores = ?, allocated_ram_gb = ? WHERE worker_id = ?",
+            (int(agg["cores"]), float(agg["ram"]), wid),
+        )
+
+
+def log_job_event(conn: sqlite3.Connection, job_id: int, event: str, detail: str = "") -> None:
+    conn.execute(
+        "INSERT INTO job_events(job_id, ts, event, detail) VALUES (?, ?, ?, ?)",
+        (job_id, time.time(), event, detail),
+    )
+
+
+def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
+    now = time.time()
+    wid = str(payload["worker_id"])
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT worker_id, status, cleaned_jobs_count, last_cleanup_path, last_cleanup_at FROM workers WHERE worker_id = ?",
+                (wid,),
+            ).fetchone()
+            status = "DRAINED" if (existing and existing["status"] == "DRAINED") else "ONLINE"
+            cleaned_count = existing["cleaned_jobs_count"] if existing else 0
+            last_cleanup_path = existing["last_cleanup_path"] if existing else ""
+            last_cleanup_at = existing["last_cleanup_at"] if existing else None
+
+            conn.execute(
+                """
+                INSERT INTO workers (
+                    worker_id, hostname, ip_address, os_info, cpu_cores, total_ram_gb,
+                    free_ram_gb, scratch_root, scratch_free_gb, solvers_json, tags_json,
+                    status, allocated_cores, allocated_ram_gb, last_heartbeat, registered_at,
+                    cleaned_jobs_count, last_cleanup_path, last_cleanup_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?, ?, ?, ?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    ip_address = excluded.ip_address,
+                    os_info = excluded.os_info,
+                    cpu_cores = excluded.cpu_cores,
+                    total_ram_gb = excluded.total_ram_gb,
+                    free_ram_gb = excluded.free_ram_gb,
+                    scratch_root = excluded.scratch_root,
+                    scratch_free_gb = excluded.scratch_free_gb,
+                    solvers_json = excluded.solvers_json,
+                    tags_json = excluded.tags_json,
+                    status = ?,
+                    last_heartbeat = excluded.last_heartbeat
+                """,
+                (
+                    wid,
+                    payload["hostname"],
+                    payload.get("ip_address", "unknown"),
+                    payload.get("os_info", "Windows"),
+                    int(payload["cpu_cores"]),
+                    float(payload["total_ram_gb"]),
+                    float(payload.get("free_ram_gb", payload["total_ram_gb"])),
+                    payload.get("scratch_root", ""),
+                    float(payload.get("scratch_free_gb", 0.0)),
+                    json.dumps(payload.get("solvers", {}), ensure_ascii=False),
+                    json.dumps(payload.get("tags", []), ensure_ascii=False),
+                    status,
+                    now,
+                    now,
+                    cleaned_count,
+                    last_cleanup_path,
+                    last_cleanup_at,
+                    status,
+                ),
+            )
+            recompute_worker_allocations(conn, wid)
+            row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (wid,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_worker(row)  # type: ignore[return-value]
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            if existing is None:
+                conn.execute("ROLLBACK")
+                return None
+            new_status = "DRAINED" if existing["status"] == "DRAINED" else "ONLINE"
+            solvers_json = (
+                json.dumps(payload["solvers"], ensure_ascii=False)
+                if "solvers" in payload and payload["solvers"] is not None
+                else existing["solvers_json"]
+            )
+            conn.execute(
+                """
+                UPDATE workers SET
+                    free_ram_gb = COALESCE(?, free_ram_gb),
+                    scratch_free_gb = COALESCE(?, scratch_free_gb),
+                    ip_address = COALESCE(?, ip_address),
+                    solvers_json = ?,
+                    status = ?,
+                    last_heartbeat = ?
+                WHERE worker_id = ?
+                """,
+                (
+                    payload.get("free_ram_gb"),
+                    payload.get("scratch_free_gb"),
+                    payload.get("ip_address"),
+                    solvers_json,
+                    new_status,
+                    now,
+                    worker_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_worker(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def set_worker_drain(worker_id: str, drained: bool) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            if existing is None:
+                conn.execute("ROLLBACK")
+                return None
+            if drained:
+                new_status = "DRAINED"
+            else:
+                # Restore ONLINE only if heartbeat is fresh, else OFFLINE until next heartbeat
+                new_status = "ONLINE" if (now - float(existing["last_heartbeat"])) <= 25.0 else "OFFLINE"
+            conn.execute("UPDATE workers SET status = ? WHERE worker_id = ?", (new_status, worker_id))
+            row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_worker(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def delete_worker(worker_id: str) -> bool:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            active = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE assigned_worker_id = ? AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT')",
+                (worker_id,),
+            ).fetchone()["cnt"]
+            if active > 0:
+                conn.execute("ROLLBACK")
+                raise ValueError("Cannot remove worker while it has active running jobs.")
+            cur = conn.execute("DELETE FROM workers WHERE worker_id = ?", (worker_id,))
+            conn.execute("COMMIT")
+            return cur.rowcount > 0
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def list_workers() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM workers ORDER BY CASE status WHEN 'ONLINE' THEN 0 WHEN 'DRAINED' THEN 1 ELSE 2 END, hostname ASC"
+        ).fetchall()
+        return [_decode_worker(r) for r in rows]  # type: ignore[misc]
+
+
+def create_job(
+    *,
+    job_name: str,
+    submit_user: str,
+    operator_host: str,
+    operator_dir: str,
+    submit_mode: str,
+    queue: str,
+    solver: str,
+    solver_mode: str,
+    entry_file: str,
+    extra_args: str,
+    req_cores: int,
+    req_ram_gb: float,
+    target_host: str,
+    return_mode: str,
+    timeout_sec: int,
+) -> dict[str, Any]:
+    now = time.time()
+    prio = QUEUE_PRIORITY.get(queue, 50)
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_name, submit_user, operator_host, operator_dir, submit_mode,
+                    queue, priority, solver, solver_mode, entry_file, extra_args,
+                    req_cores, req_ram_gb, target_host, return_mode, timeout_sec,
+                    status, return_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?)
+                """,
+                (
+                    job_name,
+                    submit_user,
+                    operator_host,
+                    operator_dir,
+                    submit_mode,
+                    queue,
+                    prio,
+                    solver,
+                    solver_mode,
+                    entry_file,
+                    extra_args,
+                    max(1, int(req_cores)),
+                    max(0.5, float(req_ram_gb)),
+                    target_host.strip(),
+                    return_mode,
+                    max(10, int(timeout_sec)),
+                    now,
+                ),
+            )
+            job_id = int(cur.lastrowid)
+            log_job_event(
+                conn,
+                job_id,
+                "SUBMITTED",
+                f"Submitted by {submit_user}@{operator_host or 'web'} via {submit_mode} ({solver}/{solver_mode}, {req_cores}C/{req_ram_gb}GB)",
+            )
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(row)  # type: ignore[return-value]
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict[str, Any]) -> None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "UPDATE jobs SET input_zip_path = ?, input_manifest_json = ? WHERE job_id = ?",
+                (input_zip_path, json.dumps(input_manifest, ensure_ascii=False), job_id),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def _worker_supports_job(worker: dict[str, Any], job: dict[str, Any]) -> bool:
+    solver = job["solver"]
+    solver_mode = job["solver_mode"]
+    solvers_map = worker.get("solvers", {})
+    if solver == "custom":
+        return True
+    info = solvers_map.get(solver)
+    if not info:
+        return False
+    if solver_mode == "real":
+        return bool(info.get("installed", False))
+    return bool(info.get("installed", False) or info.get("mock_supported", True))
+
+
+def lease_job_for_worker(worker_id: str) -> dict[str, Any] | None:
+    """Atomically select and lease the highest-priority eligible QUEUED job for worker_id."""
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            w_row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            if w_row is None:
+                conn.execute("ROLLBACK")
+                return None
+            worker = _decode_worker(w_row)
+            assert worker is not None
+
+            conn.execute("UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?", (now, worker_id))
+            if worker["status"] != "ONLINE":
+                conn.execute("COMMIT")
+                return None
+
+            recompute_worker_allocations(conn, worker_id)
+            w_row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            worker = _decode_worker(w_row)
+            assert worker is not None
+
+            avail_cores = int(worker["cpu_cores"]) - int(worker["allocated_cores"])
+            avail_ram = float(worker["total_ram_gb"]) - float(worker["allocated_ram_gb"])
+            if avail_cores <= 0 or avail_ram <= 0:
+                conn.execute("COMMIT")
+                return None
+
+            queued_rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'QUEUED' AND cancel_requested = 0
+                ORDER BY priority DESC, created_at ASC
+                """
+            ).fetchall()
+
+            chosen: dict[str, Any] | None = None
+            for jr in queued_rows:
+                job = _decode_job(jr)
+                assert job is not None
+                target = (job.get("target_host") or "").strip().lower()
+                if target and target not in (worker["hostname"].lower(), worker["worker_id"].lower()):
+                    continue
+                if not _worker_supports_job(worker, job):
+                    continue
+                if int(job["req_cores"]) > avail_cores:
+                    continue
+                if float(job["req_ram_gb"]) > avail_ram + 0.01:
+                    continue
+                chosen = job
+                break
+
+            if chosen is None:
+                conn.execute("COMMIT")
+                return None
+
+            jid = int(chosen["job_id"])
+            conn.execute(
+                """
+                UPDATE jobs SET
+                    status = 'DISPATCHED',
+                    assigned_worker_id = ?,
+                    assigned_worker_host = ?,
+                    dispatched_at = ?
+                WHERE job_id = ?
+                """,
+                (worker_id, worker["hostname"], now, jid),
+            )
+            recompute_worker_allocations(conn, worker_id)
+            log_job_event(conn, jid, "DISPATCHED", f"Leased to compute node {worker['hostname']} ({worker_id})")
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (jid,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def mark_job_started(job_id: int, worker_id: str) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            if row["status"] in TERMINAL_STATUSES:
+                conn.execute("COMMIT")
+                return _decode_job(row)
+            conn.execute(
+                "UPDATE jobs SET status = 'RUNNING', started_at = COALESCE(started_at, ?) WHERE job_id = ? AND assigned_worker_id = ?",
+                (now, job_id, worker_id),
+            )
+            log_job_event(conn, job_id, "RUNNING", f"Execution started on {row['assigned_worker_host'] or worker_id}")
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def append_job_logs(job_id: int, lines: list[dict[str, Any]]) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT status, cancel_requested, assigned_worker_id FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            if row["assigned_worker_id"]:
+                conn.execute(
+                    """
+                    UPDATE workers
+                    SET last_heartbeat = ?,
+                        status = CASE WHEN status = 'OFFLINE' THEN 'ONLINE' ELSE status END
+                    WHERE worker_id = ?
+                    """,
+                    (now, row["assigned_worker_id"]),
+                )
+            if lines:
+                conn.executemany(
+                    "INSERT INTO job_logs(job_id, ts, stream, line) VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            job_id,
+                            float(item.get("ts", now)),
+                            str(item.get("stream", "stdout")),
+                            str(item.get("line", "")),
+                        )
+                        for item in lines
+                    ],
+                )
+            conn.execute("COMMIT")
+            return {"status": row["status"], "cancel_requested": bool(row["cancel_requested"])}
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def set_job_result_archive(
+    job_id: int,
+    result_zip_path: str,
+    returned_files: list[dict[str, Any]],
+    return_status: str,
+    writeback_detail: str = "",
+) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            returned_at = now if return_status == "WRITTEN_BACK" else row["returned_at"]
+            conn.execute(
+                """
+                UPDATE jobs SET
+                    status = CASE WHEN status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') THEN status ELSE 'STAGE_OUT' END,
+                    result_zip_path = ?,
+                    returned_files_json = ?,
+                    return_status = ?,
+                    returned_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    result_zip_path,
+                    json.dumps(returned_files, ensure_ascii=False),
+                    return_status,
+                    returned_at,
+                    job_id,
+                ),
+            )
+            detail = f"{len(returned_files)} files staged ({return_status})"
+            if writeback_detail:
+                detail += f" - {writeback_detail}"
+            log_job_event(conn, job_id, "STAGE_OUT", detail)
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def complete_job(
+    job_id: int,
+    *,
+    worker_id: str,
+    final_status: str,
+    exit_code: int | None,
+    error_message: str,
+    cleanup_verified: bool,
+    cleanup_detail: str,
+    scratch_path_cleaned: str = "",
+) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+
+            effective_status = final_status
+            if row["cancel_requested"] and final_status != "SUCCEEDED":
+                effective_status = "CANCELLED"
+
+            conn.execute(
+                """
+                UPDATE jobs SET
+                    status = ?,
+                    exit_code = ?,
+                    error_message = ?,
+                    cleanup_verified = ?,
+                    cleanup_detail = ?,
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE job_id = ?
+                """,
+                (
+                    effective_status,
+                    exit_code,
+                    error_message,
+                    1 if cleanup_verified else 0,
+                    cleanup_detail,
+                    now,
+                    job_id,
+                ),
+            )
+            if worker_id:
+                recompute_worker_allocations(conn, worker_id)
+                if cleanup_verified:
+                    conn.execute(
+                        """
+                        UPDATE workers SET
+                            cleaned_jobs_count = cleaned_jobs_count + 1,
+                            last_cleanup_path = ?,
+                            last_cleanup_at = ?
+                        WHERE worker_id = ?
+                        """,
+                        (scratch_path_cleaned or cleanup_detail, now, worker_id),
+                    )
+            log_job_event(
+                conn,
+                job_id,
+                effective_status,
+                f"exit_code={exit_code}, cleanup_verified={cleanup_verified} ({cleanup_detail})",
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def cancel_job(job_id: int) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            if row["status"] in TERMINAL_STATUSES:
+                conn.execute("COMMIT")
+                return _decode_job(row)
+            if row["status"] == "QUEUED":
+                conn.execute(
+                    """
+                    UPDATE jobs SET
+                        status = 'CANCELLED',
+                        cancel_requested = 1,
+                        cleanup_verified = 1,
+                        cleanup_detail = 'Never dispatched to compute node',
+                        finished_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (now, job_id),
+                )
+                log_job_event(conn, job_id, "CANCELLED", "Cancelled while QUEUED")
+            else:
+                conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE job_id = ?", (job_id,))
+                log_job_event(conn, job_id, "CANCEL_REQUESTED", "Kill signal queued for compute node")
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def acknowledge_job_return(job_id: int, return_status: str = "PULLED_BY_CLI", purged_staging: bool = False) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            conn.execute(
+                "UPDATE jobs SET return_status = ?, returned_at = ? WHERE job_id = ?",
+                (return_status, now, job_id),
+            )
+            log_job_event(
+                conn,
+                job_id,
+                "RETURN_ACK",
+                f"Operator acknowledged result delivery ({return_status}, staging_purged={purged_staging})",
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_job(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def diagnose_queue_reason(job: dict[str, Any], workers: list[dict[str, Any]]) -> str:
+    """Return a concise explanation for why a QUEUED job has not been leased yet."""
+    if job.get("status") != "QUEUED":
+        return ""
+    online = [w for w in workers if w.get("status") == "ONLINE"]
+    if not online:
+        return "暂无在线计算节点 (ONLINE)"
+
+    target = (job.get("target_host") or "").strip().lower()
+    if target:
+        candidates = [w for w in online if target in (w["hostname"].lower(), w["worker_id"].lower())]
+        if not candidates:
+            return f"指定节点 {job.get('target_host')} 未在线或已暂停分发"
+    else:
+        candidates = online
+
+    solver = job["solver"]
+    solver_mode = job.get("solver_mode", "auto")
+    capable = [w for w in candidates if _worker_supports_job(w, job)]
+    if not capable:
+        if solver_mode == "real":
+            return f"在线节点未检测到 {solver.upper()} 真实求解器 (REAL)"
+        return f"在线节点不支持求解器 {solver.upper()}"
+
+    req_cores = int(job["req_cores"])
+    req_ram = float(job["req_ram_gb"])
+    has_cores = [w for w in capable if (int(w["cpu_cores"]) - int(w["allocated_cores"])) >= req_cores]
+    if not has_cores:
+        return f"等待空闲 CPU 核数 >= {req_cores}C"
+
+    has_ram = [w for w in has_cores if (float(w["total_ram_gb"]) - float(w["allocated_ram_gb"])) >= req_ram - 0.01]
+    if not has_ram:
+        return f"等待空闲内存 >= {req_ram:g}G"
+
+    return "等待调度器下一轮派发..."
+
+
+def get_job(job_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        job = _decode_job(row)
+        if job and job["status"] == "QUEUED":
+            workers = [_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()]
+            job["queue_reason"] = diagnose_queue_reason(job, [w for w in workers if w])
+        elif job:
+            job["queue_reason"] = ""
+        return job
+
+
+def list_jobs(
+    *,
+    submit_user: str | None = None,
+    status: str | None = None,
+    solver: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if submit_user:
+        clauses.append("submit_user = ?")
+        params.append(submit_user)
+    if status and status != "ALL":
+        clauses.append("status = ?")
+        params.append(status)
+    if solver and solver != "ALL":
+        clauses.append("solver = ?")
+        params.append(solver)
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(500, limit)))
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM jobs {where_sql} ORDER BY job_id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        jobs = [_decode_job(r) for r in rows]
+        if any(j and j["status"] == "QUEUED" for j in jobs):
+            workers = [w for w in (_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()) if w]
+            for j in jobs:
+                if j:
+                    j["queue_reason"] = diagnose_queue_reason(j, workers) if j["status"] == "QUEUED" else ""
+        else:
+            for j in jobs:
+                if j:
+                    j["queue_reason"] = ""
+        return [j for j in jobs if j]
+
+
+def get_job_logs(job_id: int, after_id: int = 0, limit: int = 1000) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, stream, line FROM job_logs WHERE job_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            (job_id, after_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_job_events(job_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, event, detail FROM job_events WHERE job_id = ? ORDER BY id ASC",
+            (job_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_cluster_overview() -> dict[str, Any]:
+    with get_conn() as conn:
+        workers = [_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()]
+        online = [w for w in workers if w and w["status"] == "ONLINE"]
+        total_cores = sum(int(w["cpu_cores"]) for w in online)
+        used_cores = sum(int(w["allocated_cores"]) for w in online)
+        total_ram = sum(float(w["total_ram_gb"]) for w in online)
+        used_ram = sum(float(w["allocated_ram_gb"]) for w in online)
+
+        counts_rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status").fetchall()
+        status_counts = {r["status"]: int(r["cnt"]) for r in counts_rows}
+
+        cleanup_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_done,
+                COALESCE(SUM(CASE WHEN cleanup_verified = 1 THEN 1 ELSE 0 END), 0) AS verified_done
+            FROM jobs
+            WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND assigned_worker_id IS NOT NULL
+            """
+        ).fetchone()
+
+        return {
+            "nodes_total": len(workers),
+            "nodes_online": len(online),
+            "nodes_drained": sum(1 for w in workers if w and w["status"] == "DRAINED"),
+            "nodes_offline": sum(1 for w in workers if w and w["status"] == "OFFLINE"),
+            "cores_total": total_cores,
+            "cores_used": used_cores,
+            "ram_total_gb": round(total_ram, 2),
+            "ram_used_gb": round(used_ram, 2),
+            "jobs_queued": status_counts.get("QUEUED", 0),
+            "jobs_running": status_counts.get("DISPATCHED", 0)
+            + status_counts.get("RUNNING", 0)
+            + status_counts.get("STAGE_OUT", 0),
+            "jobs_succeeded": status_counts.get("SUCCEEDED", 0),
+            "jobs_failed": status_counts.get("FAILED", 0),
+            "jobs_cancelled": status_counts.get("CANCELLED", 0),
+            "cleanup_audited_total": int(cleanup_row["total_done"]),
+            "cleanup_verified_total": int(cleanup_row["verified_done"]),
+        }
+
+
+# ---------------------------------------------------------------------------
+# User Accounts & Sessions
+# ---------------------------------------------------------------------------
+
+
+def _decode_user(row: sqlite3.Row | None, *, include_api_token: bool = False) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d.pop("password_hash", None)
+    if not include_api_token:
+        d.pop("api_token", None)
+    d["is_active"] = bool(d.get("is_active", 1))
+    return d
+
+
+def create_user(
+    *,
+    username: str,
+    display_name: str,
+    password_hash: str,
+    role: str,
+    api_token: str,
+    default_operator_host: str = "",
+) -> dict[str, Any]:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO users (
+                    username, display_name, password_hash, role, api_token,
+                    default_operator_host, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (username, display_name, password_hash, role, api_token, default_operator_host, now),
+            )
+            uid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_user(row, include_api_token=True)  # type: ignore[return-value]
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def get_user_auth_row(username: str) -> dict[str, Any] | None:
+    """Return raw user record including password_hash for login verification."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return dict(row) if row is not None else None
+
+
+def get_user_by_id(user_id: int, *, include_api_token: bool = False) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return _decode_user(row, include_api_token=include_api_token)
+
+
+def get_user_by_api_token(api_token: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE api_token = ? AND is_active = 1",
+            (api_token,),
+        ).fetchone()
+        return _decode_user(row, include_api_token=True)
+
+
+def get_user_by_session_hash(token_hash: str) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT u.*
+            FROM sessions s
+            JOIN users u ON s.user_id = u.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1
+            """,
+            (token_hash, now),
+        ).fetchone()
+        return _decode_user(row, include_api_token=True)
+
+
+def record_user_login_and_session(
+    *,
+    user_id: int,
+    token_hash: str,
+    expires_at: float,
+    user_agent: str = "",
+) -> dict[str, Any] | None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("UPDATE users SET last_login_at = ? WHERE user_id = ?", (now, user_id))
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
+                (token_hash, user_id, now, expires_at, user_agent[:200]),
+            )
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_user(row, include_api_token=True)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def delete_session(token_hash: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+
+def delete_user_sessions(user_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def list_users() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.*,
+                   (SELECT COUNT(*) FROM jobs j WHERE j.submit_user = u.username) AS job_count
+            FROM users u
+            ORDER BY CASE u.role WHEN 'admin' THEN 0 ELSE 1 END, u.user_id ASC
+            """
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            u = _decode_user(r, include_api_token=False)
+            if u:
+                result.append(u)
+        return result
+
+
+def update_user_profile(
+    user_id: int,
+    *,
+    display_name: str | None = None,
+    default_operator_host: str | None = None,
+) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            new_disp = display_name if display_name is not None else row["display_name"]
+            new_host = default_operator_host if default_operator_host is not None else row["default_operator_host"]
+            conn.execute(
+                "UPDATE users SET display_name = ?, default_operator_host = ? WHERE user_id = ?",
+                (new_disp, new_host, user_id),
+            )
+            updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_user(updated, include_api_token=True)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def update_user_password(user_id: int, new_password_hash: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE users SET password_hash = ? WHERE user_id = ?", (new_password_hash, user_id))
+        return cur.rowcount > 0
+
+
+def rotate_user_api_token(user_id: int, new_api_token: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute("UPDATE users SET api_token = ? WHERE user_id = ?", (new_api_token, user_id))
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK")
+                return None
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _decode_user(row, include_api_token=True)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def admin_update_user(
+    user_id: int,
+    *,
+    role: str | None = None,
+    is_active: bool | None = None,
+    display_name: str | None = None,
+    new_password_hash: str | None = None,
+    rotated_token_on_disable: str | None = None,
+) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            next_role = role if role is not None else row["role"]
+            next_active = (1 if is_active else 0) if is_active is not None else row["is_active"]
+            next_disp = display_name if display_name is not None else row["display_name"]
+            next_pw = new_password_hash if new_password_hash is not None else row["password_hash"]
+            next_tok = rotated_token_on_disable if (is_active is False and rotated_token_on_disable) else row["api_token"]
+            conn.execute(
+                """
+                UPDATE users
+                SET role = ?, is_active = ?, display_name = ?, password_hash = ?, api_token = ?
+                WHERE user_id = ?
+                """,
+                (next_role, next_active, next_disp, next_pw, next_tok, user_id),
+            )
+            if is_active is False:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            updated = conn.execute(
+                """
+                SELECT u.*, (SELECT COUNT(*) FROM jobs j WHERE j.submit_user = u.username) AS job_count
+                FROM users u WHERE u.user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
+            return _decode_user(updated, include_api_token=False)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise

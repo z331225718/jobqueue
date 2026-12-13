@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JobQueue Studio · Windows LAN EDA 分布式仿真调度平台</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <!-- ===================================================================== -->
+  <!-- 1. AUTHENTICATION GATE SCREEN                                         -->
+  <!-- ===================================================================== -->
+  <div id="authScreen" class="auth-screen hidden">
+    <div class="auth-showcase">
+      <div class="showcase-grid"></div>
+      <div class="showcase-inner">
+        <div class="showcase-brand">
+          <div class="brand-emblem">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+              <path d="M6.5 10v5.5A2.5 2.5 0 0 0 9 18h5"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="showcase-name">JOBQUEUE <span class="showcase-ver">STUDIO</span></div>
+            <div class="showcase-sub">Windows LAN Distributed EDA/CAE Scheduler</div>
+          </div>
+        </div>
+
+        <div class="showcase-hero">
+          <h1>集中操作机提交，<br />局域网多机并行求解。</h1>
+          <p>复刻 Linux LSF <code>bsub</code> 工程体验，为 Ansys AEDT、Cadence Sigrity、Keysight ADS 与 Synopsys HSPICE 提供自动分发、实时日志追踪与算力机零残留闭环。</p>
+
+          <div class="solver-pill-row">
+            <span class="solver-badge solver-ansys">ANSYS AEDT</span>
+            <span class="solver-badge solver-sigrity">CADENCE SIGRITY</span>
+            <span class="solver-badge solver-ads">KEYSIGHT ADS</span>
+            <span class="solver-badge solver-hspice">SYNOPSYS HSPICE</span>
+          </div>
+        </div>
+
+        <div class="showcase-pillars">
+          <div class="pillar-item">
+            <div class="pillar-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-6-6-6M12 19h8"/></svg>
+            </div>
+            <div>
+              <div class="pillar-title">操作机目录直连 &amp; CLI</div>
+              <div class="pillar-desc">多用户仅需登录操作机或浏览器，任务结束后结果自动写回原工程目录。</div>
+            </div>
+          </div>
+          <div class="pillar-item">
+            <div class="pillar-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </div>
+            <div>
+              <div class="pillar-title">多核资源感知自动分发</div>
+              <div class="pillar-desc">实时匹配算力节点 CPU 核数、物理内存与求解器版本，支持指定主机。</div>
+            </div>
+          </div>
+          <div class="pillar-item">
+            <div class="pillar-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+            </div>
+            <div>
+              <div class="pillar-title">算力节点严格零残留</div>
+              <div class="pillar-desc">隔离沙箱运行，结果回传后立即销毁进程树与临时目录并校验 0 字节残留。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="auth-panel">
+      <div class="auth-card">
+        <div class="auth-card-hdr">
+          <h2>欢迎进入仿真调度工作台</h2>
+          <p>使用个人账号登录以提交任务、查看日志并管理专属 CLI 令牌</p>
+        </div>
+
+        <div class="segmented-tabs" id="authModeTabs">
+          <button type="button" class="seg-btn active" data-auth-mode="login">账号登录</button>
+          <button type="button" class="seg-btn" data-auth-mode="register">注册新工程师</button>
+        </div>
+
+        <!-- Login Form -->
+        <form id="loginForm" class="auth-form">
+          <div class="field">
+            <label for="loginUsername">用户名</label>
+            <input type="text" id="loginUsername" autocomplete="username" placeholder="例如: admin 或 zhangsan" required />
+          </div>
+          <div class="field">
+            <label for="loginPassword">登录密码</label>
+            <input type="password" id="loginPassword" autocomplete="current-password" placeholder="输入密码" required />
+          </div>
+          <div class="error-alert hidden" id="loginError"></div>
+          <button type="submit" class="btn btn-primary btn-block" id="loginSubmitBtn">登录工作台</button>
+          <div class="auth-hint-box">
+            <span>初始管理员账号：<code>admin</code> / 密码：<code>admin123</code></span>
+            <button type="button" class="link-btn" id="fillAdminBtn">一键填入</button>
+          </div>
+        </form>
+
+        <!-- Register Form -->
+        <form id="registerForm" class="auth-form hidden">
+          <div class="field-row-2">
+            <div class="field">
+              <label for="regUsername">用户名 (英文/数字)</label>
+              <input type="text" id="regUsername" placeholder="如: alice" required />
+            </div>
+            <div class="field">
+              <label for="regDisplayName">显示姓名</label>
+              <input type="text" id="regDisplayName" placeholder="如: 张三 (SI组)" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="regOpHost">默认操作机名 (可选)</label>
+            <input type="text" id="regOpHost" placeholder="如: WIN-OP-01" />
+          </div>
+          <div class="field">
+            <label for="regPassword">设置密码 (至少 6 位)</label>
+            <input type="password" id="regPassword" autocomplete="new-password" placeholder="不少于 6 位字符" required />
+          </div>
+          <div class="error-alert hidden" id="registerError"></div>
+          <button type="submit" class="btn btn-primary btn-block" id="registerSubmitBtn">创建账号并登录</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 2. AUTHENTICATED APPLICATION SHELL                                    -->
+  <!-- ===================================================================== -->
+  <div id="appShell" class="app-shell hidden">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="sidebar-brand">
+          <div class="brand-emblem sm">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+              <path d="M6.5 10v5.5A2.5 2.5 0 0 0 9 18h5"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="sb-brand-name">JobQueue</div>
+            <div class="sb-brand-sub">LAN EDA Studio</div>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button type="button" class="nav-item active" data-view="dashboard">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+            <span>调度总览</span>
+            <span class="nav-badge" id="navJobsBadge">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="nodes">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="1.5"/><rect x="2" y="14" width="20" height="6" rx="1.5"/><path d="M6 7h.01M6 17h.01"/></svg>
+            <span>计算节点集群</span>
+            <span class="nav-badge" id="navNodesBadge">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="cli">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg>
+            <span>命令行与令牌</span>
+          </button>
+          <button type="button" class="nav-item hidden" id="navUsersBtn" data-view="users">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span>用户与权限</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="theme-toggle-btn" id="themeToggleBtn">
+          <svg id="themeIconSun" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span id="themeToggleText">切换深色模式</span>
+        </button>
+
+        <div class="user-card">
+          <div class="user-avatar" id="userAvatarInitials">AD</div>
+          <div class="user-meta">
+            <div class="user-disp-row">
+              <span class="user-disp" id="userDisplayName">管理员</span>
+              <span class="role-pill" id="userRolePill">ADMIN</span>
+            </div>
+            <div class="user-handle mono" id="userHandleText">@admin</div>
+          </div>
+          <div class="user-actions">
+            <button type="button" class="icon-btn" id="openProfileBtn" title="账号与密码设置">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+            <button type="button" class="icon-btn danger" id="logoutBtn" title="退出登录">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="viewHeading">调度总览</h1>
+          <span class="topbar-sub" id="viewSubheading">实时监测局域网计算集群负载与仿真作业队列</span>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="lan-chip">
+            <span class="status-dot" id="connPulse"></span>
+            <span class="lan-chip-lbl">MASTER</span>
+            <code id="masterLanUrl">http://127.0.0.1:8000</code>
+            <button type="button" class="chip-copy-btn" id="copyLanBtn">复制</button>
+          </div>
+
+          <div class="dropdown-wrap">
+            <button type="button" class="btn btn-secondary" id="demoMenuBtn">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>快速链路自检</span>
+              <svg class="btn-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div class="dropdown-menu hidden" id="demoMenu">
+              <div class="dropdown-hdr">Mock 引擎 · 验证跨机分发与零残留</div>
+              <button type="button" class="dropdown-item" data-solver="hspice"><span class="solver-badge solver-hspice">HSPICE</span><span>DDR5 DQ 通道瞬态</span></button>
+              <button type="button" class="dropdown-item" data-solver="ansys"><span class="solver-badge solver-ansys">ANSYS</span><span>HFSS PCIe5 过孔</span></button>
+              <button type="button" class="dropdown-item" data-solver="sigrity"><span class="solver-badge solver-sigrity">SIGRITY</span><span>PowerSI PDN 阻抗</span></button>
+              <button type="button" class="dropdown-item" data-solver="ads"><span class="solver-badge solver-ads">ADS</span><span>28GHz LNA S参数</span></button>
+            </div>
+          </div>
+
+          <button type="button" class="btn btn-primary" id="openSubmitBtn">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>新建仿真任务 (bsub)</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content-area">
+        <!-- VIEW 1: DASHBOARD -->
+        <section id="view-dashboard" class="view-pane">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span>在线计算节点</span>
+                <span class="kpi-ico blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="1.5"/><rect x="2" y="14" width="20" height="6" rx="1.5"/></svg></span>
+              </div>
+              <div class="kpi-number"><span id="kpiNodesOnline">0</span><small id="kpiNodesSub">/ 0 台</small></div>
+              <div class="kpi-foot" id="kpiNodesMeta">等待计算节点接入</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span>vCPU 核心调度</span>
+                <span class="kpi-ico cyan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg></span>
+              </div>
+              <div class="kpi-number"><span id="kpiCoresUsed">0</span><small id="kpiCoresTotal">/ 0 Cores</small></div>
+              <div class="progress-bar"><div class="progress-fill blue" id="kpiCoresBar" style="width:0%"></div></div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span>集群物理内存池</span>
+                <span class="kpi-ico amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 19v-8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8"/><path d="M2 19h20"/></svg></span>
+              </div>
+              <div class="kpi-number"><span id="kpiRamUsed">0.0</span><small id="kpiRamTotal">/ 0.0 GB</small></div>
+              <div class="progress-bar"><div class="progress-fill amber" id="kpiRamBar" style="width:0%"></div></div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span>活跃仿真作业</span>
+                <span class="kpi-ico violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+              </div>
+              <div class="kpi-number"><span id="kpiJobsActive">0</span><small>运行 · <span id="kpiJobsQueued">0</span> 排队</small></div>
+              <div class="kpi-foot" id="kpiJobsSummary">已完成 0 · 失败 0 · 取消 0</div>
+            </div>
+
+            <div class="kpi-card kpi-emerald">
+              <div class="kpi-top">
+                <span>算力机零残留审计</span>
+                <span class="kpi-ico emerald"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></span>
+              </div>
+              <div class="kpi-number emerald"><span id="kpiCleanupRate">100%</span><small id="kpiCleanupCount">(0 / 0)</small></div>
+              <div class="kpi-foot">计算完成即刻擦除算力节点临时目录</div>
+            </div>
+          </div>
+
+          <!-- Compact Node Status Strip -->
+          <div class="surface-card">
+            <div class="card-hdr">
+              <div class="card-title-row">
+                <span class="tag-code">BHOSTS</span>
+                <h3>算力节点即时快照</h3>
+              </div>
+              <button type="button" class="link-btn" id="jumpToNodesBtn">查看集群详情与节点接入 →</button>
+            </div>
+            <div class="compact-hosts-row" id="compactHostsRow">
+              <div class="empty-box">暂无在线计算节点</div>
+            </div>
+          </div>
+
+          <!-- Jobs Queue Table -->
+          <div class="surface-card">
+            <div class="card-hdr wrap">
+              <div class="card-title-row">
+                <span class="tag-code">BJOBS</span>
+                <h3>仿真任务队列</h3>
+              </div>
+              <div class="toolbar">
+                <div class="search-wrap">
+                  <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input type="text" id="jobSearchInput" placeholder="搜索任务名 / JOBID / 用户 / 主机..." />
+                </div>
+                <div class="segmented-tabs compact" id="statusFilterGroup">
+                  <button type="button" class="seg-btn active" data-status="ALL">全部</button>
+                  <button type="button" class="seg-btn" data-status="MINE">我的</button>
+                  <button type="button" class="seg-btn" data-status="QUEUED">排队</button>
+                  <button type="button" class="seg-btn" data-status="RUNNING">运行</button>
+                  <button type="button" class="seg-btn" data-status="SUCCEEDED">完成</button>
+                  <button type="button" class="seg-btn" data-status="FAILED">异常</button>
+                </div>
+                <select id="solverFilterSelect" class="select-ui">
+                  <option value="ALL">全部求解器</option>
+                  <option value="ansys">Ansys</option>
+                  <option value="sigrity">Sigrity</option>
+                  <option value="ads">ADS</option>
+                  <option value="hspice">HSPICE</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>JOBID</th>
+                    <th>求解器与任务名</th>
+                    <th>提交用户 / 操作机路径</th>
+                    <th>资源规格</th>
+                    <th>算力节点</th>
+                    <th>状态</th>
+                    <th>结果回传 &amp; 零残留</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="jobsTableBody">
+                  <tr><td colspan="8" class="empty-cell">暂无仿真任务</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: COMPUTE NODES -->
+        <section id="view-nodes" class="view-pane hidden">
+          <div class="surface-card">
+            <div class="card-hdr">
+              <div class="card-title-row">
+                <span class="tag-code">BHOSTS</span>
+                <h3>局域网计算节点资源矩阵</h3>
+              </div>
+              <span class="muted-sm">管理员可暂停 (Drain) 或移除离线节点</span>
+            </div>
+            <div class="hosts-grid" id="hostsGrid">
+              <div class="empty-box">暂无计算节点</div>
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <div class="card-hdr">
+              <div class="card-title-row">
+                <span class="tag-code">ONBOARD</span>
+                <h3>接入新的 Windows 计算节点（零依赖）</h3>
+              </div>
+            </div>
+            <div class="onboard-grid">
+              <div class="onboard-block">
+                <h4>方式一：下载独立计算节点套件</h4>
+                <p>在目标 Windows 计算机器上解压并双击 <code>start_worker.bat</code>，无需安装第三方包或配置 Python 环境。</p>
+                <a class="btn btn-primary" href="/api/bootstrap/worker_kit.zip">下载 worker_kit.zip</a>
+              </div>
+              <div class="onboard-block">
+                <h4>方式二：PowerShell 一键拉取并启动</h4>
+                <p>在计算节点的 PowerShell 终端直接执行以下指令，自动下载最新版本并加入当前集群：</p>
+                <div class="code-box">
+                  <code id="psBootstrapCmd">powershell -ExecutionPolicy Bypass -Command "irm http://127.0.0.1:8000/api/bootstrap/install_worker.ps1 | iex"</code>
+                  <button type="button" class="btn btn-xs btn-secondary" id="copyPsCmdBtn">复制</button>
+                </div>
+              </div>
+              <div class="onboard-block">
+                <h4>主控机防火墙放行参考（TCP 8000）</h4>
+                <p>若局域网其他机器无法访问主控机，在主控机管理员 PowerShell 运行：</p>
+                <div class="code-box">
+                  <code id="fwCmd">New-NetFirewallRule -DisplayName "JobQueue Master 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow</code>
+                  <button type="button" class="btn btn-xs btn-secondary" id="copyFwCmdBtn">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: CLI & API TOKEN -->
+        <section id="view-cli" class="view-pane hidden">
+          <div class="cli-grid">
+            <div class="surface-card">
+              <div class="card-hdr">
+                <div class="card-title-row">
+                  <span class="tag-code">TOKEN</span>
+                  <h3>个人 CLI API 访问令牌</h3>
+                </div>
+              </div>
+              <div class="card-pad">
+                <p class="muted-sm">命令行工具 <code>bsub</code> / <code>bjobs</code> / <code>bkill</code> 使用此令牌代表您的账号提交与管理仿真。</p>
+                <div class="token-display">
+                  <code id="apiTokenValue" class="mono">jq_••••••••••••••••••••</code>
+                  <button type="button" class="btn btn-xs btn-secondary" id="toggleTokenBtn">显示</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="copyTokenBtn">复制</button>
+                  <button type="button" class="btn btn-xs btn-danger" id="rotateTokenBtn">轮换重置</button>
+                </div>
+                <div class="cli-dl-row">
+                  <a class="btn btn-primary" id="dlCliKitBtn" href="/api/bootstrap/cli_kit.zip">下载已预配置令牌的 cli_kit.zip</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface-card">
+              <div class="card-hdr">
+                <div class="card-title-row">
+                  <span class="tag-code">LSF CLI</span>
+                  <h3>操作机命令行速查</h3>
+                </div>
+              </div>
+              <div class="card-pad">
+                <pre class="cli-cheatsheet" id="cliCheatsheet"># 1. 若未下载预配置套件，先在操作机登录一次保存令牌:
+python bsub.py login -u engineer --server http://127.0.0.1:8000
+
+# 2. 提交 Ansys AEDT 工程到指定高配节点并等待结果写回原目录:
+bsub -s ansys -n 8 -M 32 -m zzm -d "F:\ansys_test" -e "top.aedt" --wait
+
+# 3. 查看集群节点与队列状态:
+bhosts
+bjobs
+
+# 4. 实时追踪日志 / 终止任务:
+bpeek -f 1005
+bkill 1005</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: ADMIN USER MANAGEMENT -->
+        <section id="view-users" class="view-pane hidden">
+          <div class="surface-card">
+            <div class="card-hdr">
+              <div class="card-title-row">
+                <span class="tag-code">RBAC</span>
+                <h3>平台账号与权限管理</h3>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="openCreateUserBtn">+ 创建新用户</button>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>用户名</th>
+                    <th>显示姓名</th>
+                    <th>默认操作机</th>
+                    <th>角色</th>
+                    <th>已提交任务</th>
+                    <th>状态</th>
+                    <th class="text-right">管理操作</th>
+                  </tr>
+                </thead>
+                <tbody id="usersTableBody">
+                  <tr><td colspan="8" class="empty-cell">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 3. MODALS & SLIDE-OVER JOB INSPECTOR DRAWER                           -->
+  <!-- ===================================================================== -->
+
+  <!-- Submit Job Modal (bsub Composer) -->
+  <div class="modal-backdrop hidden" id="submitModal">
+    <div class="modal modal-lg">
+      <div class="modal-hdr">
+        <div>
+          <span class="tag-code">BSUB</span>
+          <h3>提交分布式仿真作业</h3>
+        </div>
+        <button type="button" class="btn-close" data-close="submitModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="sec-lbl">1. 选择仿真求解器</label>
+        <div class="solver-grid" id="solverSelector">
+          <button type="button" class="solver-opt active" data-solver="hspice"><span class="solver-badge solver-hspice">HSPICE</span><small>Synopsys 网表</small></button>
+          <button type="button" class="solver-opt" data-solver="ansys"><span class="solver-badge solver-ansys">ANSYS</span><small>HFSS / AEDT</small></button>
+          <button type="button" class="solver-opt" data-solver="sigrity"><span class="solver-badge solver-sigrity">SIGRITY</span><small>PowerSI / PDN</small></button>
+          <button type="button" class="solver-opt" data-solver="ads"><span class="solver-badge solver-ads">ADS</span><small>Keysight RF</small></button>
+          <button type="button" class="solver-opt" data-solver="custom"><span class="solver-badge solver-custom">CUSTOM</span><small>批处理脚本</small></button>
+        </div>
+
+        <label class="sec-lbl" style="margin-top:16px;">2. 工程输入与回传模式</label>
+        <div class="segmented-tabs" id="submitModeTabs">
+          <button type="button" class="seg-btn active" data-mode="server_path">操作机本地目录直连（结束后自动写回原目录）</button>
+          <button type="button" class="seg-btn" data-mode="upload">浏览器上传工程文件夹 / ZIP 压缩包</button>
+        </div>
+
+        <div id="modeServerPathPane" class="pane-box">
+          <div class="field-row-2-1">
+            <div class="field">
+              <label>操作机工程目录 (Windows Server Path)</label>
+              <div class="input-btn-row">
+                <input type="text" id="subOperatorDir" placeholder="例如: F:\ansys_test" />
+                <button type="button" class="btn btn-secondary" id="openBrowseBtn">浏览目录...</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>入口主文件 (Entry File)</label>
+              <input type="text" id="subEntryFilePath" value="top.sp" />
+            </div>
+          </div>
+        </div>
+
+        <div id="modeUploadPane" class="pane-box hidden">
+          <div class="dropzone-grid">
+            <label class="dropzone" for="uploadFolderInput">
+              <svg class="dz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span class="dz-title">点击选择工程文件夹（含子目录）</span>
+              <span class="dz-stat" id="uploadFolderStat">未选择文件夹</span>
+              <input type="file" id="uploadFolderInput" class="sr-only" webkitdirectory directory multiple />
+            </label>
+            <label class="dropzone" for="uploadZipInput">
+              <svg class="dz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span class="dz-title">或上传已打包的 .ZIP 压缩包</span>
+              <span class="dz-stat" id="uploadZipStat">未选择 ZIP</span>
+              <input type="file" id="uploadZipInput" class="sr-only" accept=".zip" />
+            </label>
+          </div>
+          <div class="field" style="margin-top:10px;">
+            <label>文件夹 / ZIP 内的入口主文件名</label>
+            <input type="text" id="subEntryFileUpload" value="top.sp" />
+          </div>
+        </div>
+
+        <div class="field-grid-4" style="margin-top:14px;">
+          <div class="field"><label>任务名称 (-J)</label><input type="text" id="subJobName" placeholder="自动命名" /></div>
+          <div class="field">
+            <label>调度队列 (-q)</label>
+            <select id="subQueue">
+              <option value="high">high (高优先级)</option>
+              <option value="normal" selected>normal (标准)</option>
+              <option value="batch">batch (批处理)</option>
+            </select>
+          </div>
+          <div class="field"><label>CPU 核数 (-n)</label><input type="number" id="subCores" min="1" max="256" value="2" /></div>
+          <div class="field"><label>内存 GB (-M)</label><input type="number" id="subRam" min="0.5" step="0.5" value="4" /></div>
+        </div>
+
+        <div class="field-grid-3" style="margin-top:10px;">
+          <div class="field">
+            <label>指定算力节点 (-m, 可选)</label>
+            <select id="subTargetHost"><option value="">自动负载均衡 (Auto Schedule)</option></select>
+          </div>
+          <div class="field">
+            <label>求解引擎模式</label>
+            <select id="subSolverMode">
+              <option value="auto" selected>Auto (有真软件跑真软件，否则跑模拟)</option>
+              <option value="mock">Mock (强制运行原型模拟引擎)</option>
+              <option value="real">Real (严格要求真实商业求解器)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>附加命令行参数 (-a)</label>
+            <input type="text" id="subExtraArgs" placeholder="可选，留空默认求解工程内全部启用 Setup" />
+          </div>
+        </div>
+
+        <div class="cli-preview">
+          <div class="cli-preview-top">
+            <span>等效 CLI 命令预览</span>
+            <button type="button" class="btn btn-xs btn-secondary" id="copyCliPreviewBtn">复制</button>
+          </div>
+          <code id="cliPreviewText">bsub -s hspice -q normal -n 2 -M 4 -d "D:\sims\project" -e "top.sp" --wait</code>
+        </div>
+        <div class="error-alert hidden" id="submitErrorBanner"></div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn btn-secondary" data-close="submitModal">取消</button>
+        <button type="button" class="btn btn-primary" id="confirmSubmitBtn">提交并调度分发</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Directory Browser Modal -->
+  <div class="modal-backdrop hidden" id="browseModal">
+    <div class="modal modal-md">
+      <div class="modal-hdr">
+        <div><span class="tag-code">FS</span><h3>浏览操作机工程目录</h3></div>
+        <button type="button" class="btn-close" data-close="browseModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="browse-bar">
+          <button type="button" class="btn btn-xs btn-secondary" id="browseUpBtn">上一级</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="browseRootBtn">驱动器</button>
+          <input type="text" id="browsePathInput" placeholder="输入目录路径并回车" />
+        </div>
+        <div class="browse-list" id="browseList"></div>
+      </div>
+      <div class="modal-ftr">
+        <span class="muted-sm" style="margin-right:auto;">点击文件夹进入；点击文件可直接设为主文件</span>
+        <button type="button" class="btn btn-primary" id="selectCurrentDirBtn">选定当前目录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Account Profile & Password Modal -->
+  <div class="modal-backdrop hidden" id="profileModal">
+    <div class="modal modal-sm">
+      <div class="modal-hdr">
+        <div><span class="tag-code">ACCOUNT</span><h3>个人资料与密码</h3></div>
+        <button type="button" class="btn-close" data-close="profileModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label>显示姓名</label><input type="text" id="profDisplayName" /></div>
+        <div class="field" style="margin-top:8px;"><label>默认操作机主机名</label><input type="text" id="profOpHost" /></div>
+        <button type="button" class="btn btn-secondary btn-sm" id="saveProfileBtn" style="margin-top:10px;">保存资料</button>
+        <hr class="divider" />
+        <div class="field"><label>当前密码</label><input type="password" id="profCurPass" /></div>
+        <div class="field" style="margin-top:8px;"><label>新密码 (至少 6 位)</label><input type="password" id="profNewPass" /></div>
+        <div class="error-alert hidden" id="profError"></div>
+        <button type="button" class="btn btn-primary btn-sm" id="changePassBtn" style="margin-top:10px;">修改登录密码</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Create User Modal -->
+  <div class="modal-backdrop hidden" id="createUserModal">
+    <div class="modal modal-sm">
+      <div class="modal-hdr">
+        <div><span class="tag-code">USER</span><h3>创建平台用户</h3></div>
+        <button type="button" class="btn-close" data-close="createUserModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label>用户名</label><input type="text" id="cuUsername" placeholder="英文/数字/下划线" /></div>
+        <div class="field" style="margin-top:8px;"><label>显示姓名</label><input type="text" id="cuDisplayName" placeholder="如: 李四" /></div>
+        <div class="field" style="margin-top:8px;"><label>初始密码 (至少 6 位)</label><input type="password" id="cuPassword" /></div>
+        <div class="field" style="margin-top:8px;">
+          <label>账号角色</label>
+          <select id="cuRole"><option value="user" selected>普通工程师 (user)</option><option value="admin">管理员 (admin)</option></select>
+        </div>
+        <div class="error-alert hidden" id="cuError"></div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn btn-secondary" data-close="createUserModal">取消</button>
+        <button type="button" class="btn btn-primary" id="confirmCreateUserBtn">创建用户</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide-over Job Inspector Drawer -->
+  <div class="drawer-backdrop hidden" id="jobDrawer">
+    <div class="drawer">
+      <div class="drawer-hdr">
+        <div>
+          <div class="drawer-title-row">
+            <span class="tag-code" id="drawerJobIdTag">#1001</span>
+            <h3 id="drawerJobTitle">Job Title</h3>
+            <span id="drawerStatusBadge" class="pill-badge">QUEUED</span>
+          </div>
+          <div class="drawer-sub mono" id="drawerJobSub">user@host</div>
+        </div>
+        <div class="drawer-actions">
+          <button type="button" class="btn btn-xs btn-danger hidden" id="drawerKillBtn">终止 (bkill)</button>
+          <a class="btn btn-xs btn-primary hidden" id="drawerDownloadZipBtn" href="#">下载结果 ZIP</a>
+          <button type="button" class="btn-close" id="closeDrawerBtn">✕</button>
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <div class="stepper" id="drawerStepper">
+          <div class="step-pill" data-step="submitted">1. 提交排队</div>
+          <div class="step-pill" data-step="dispatched">2. 节点拉取</div>
+          <div class="step-pill" data-step="running">3. 求解计算</div>
+          <div class="step-pill" data-step="returned">4. 结果回传操作机</div>
+          <div class="step-pill" data-step="cleaned">5. 计算节点零残留</div>
+        </div>
+
+        <div class="audit-row">
+          <div class="audit-card">
+            <div class="audit-lbl">操作机来源与结果归宿</div>
+            <div class="audit-val mono" id="drawerOperatorDir">-</div>
+            <div class="audit-sub" id="drawerReturnStatus">PENDING</div>
+          </div>
+          <div class="audit-card">
+            <div class="audit-lbl">计算节点无残留清理审计</div>
+            <div class="audit-val" id="drawerCleanupStatus">等待计算结束...</div>
+            <div class="audit-sub mono" id="drawerCleanupDetail">-</div>
+          </div>
+        </div>
+
+        <div class="drawer-split">
+          <div class="console-card">
+            <div class="sub-hdr">
+              <span>BPEEK 实时求解终端</span>
+              <div style="display:flex;gap:10px;align-items:center;">
+                <button type="button" class="chip-copy-btn dark" id="copyLogsBtn">复制日志</button>
+                <label class="chk-lbl"><input type="checkbox" id="autoScrollChk" checked /> 自动滚动</label>
+              </div>
+            </div>
+            <pre class="console-pre" id="drawerTerminal">正在加载日志...</pre>
+          </div>
+
+          <div class="files-card">
+            <div class="sub-hdr">
+              <span>回传仿真结果 (<span id="drawerFileCount">0</span>)</span>
+              <span class="muted-sm">点击预览</span>
+            </div>
+            <div class="files-list" id="drawerFilesList"><div class="empty-mini">暂无已回传文件</div></div>
+            <div class="preview-wrap">
+              <div class="sub-hdr"><span id="previewFileName">文件预览</span></div>
+              <pre class="preview-pre" id="previewFileContent">选择左侧任意文本 / Touchstone / CSV 结果文件进行检查...</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

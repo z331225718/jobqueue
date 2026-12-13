@@ -1,0 +1,346 @@
+"""End-to-end verification tests for JobQueue Master, Zero-Residue Worker, and LSF CLI."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+import uvicorn
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture(scope="module")
+def cluster_env():
+    """Spin up an isolated Master server and a real Worker subprocess with a dedicated scratch root."""
+    tmp_root = Path(tempfile.mkdtemp(prefix="jq_e2e_"))
+    data_dir = tmp_root / "master_data"
+    demo_dir = tmp_root / "demo_projects"
+    worker_scratch = tmp_root / "worker_scratch"
+    worker_scratch.mkdir(parents=True, exist_ok=True)
+
+    os.environ["JOBQUEUE_DATA_DIR"] = str(data_dir)
+    os.environ["JOBQUEUE_DB_PATH"] = str(data_dir / "jobqueue.db")
+    os.environ["JOBQUEUE_DEMO_ROOT"] = str(demo_dir)
+    os.environ["JOBQUEUE_HEARTBEAT_TIMEOUT"] = "15"
+
+    # Import server modules and bind paths to tmp_root regardless of prior imports
+    if str(ROOT_DIR) not in sys.path:
+        sys.path.insert(0, str(ROOT_DIR))
+    from server import config as srv_config
+    from server import db as srv_db
+    from server import demo_templates as srv_demo
+    from server import main as server_main
+
+    staging_dir = data_dir / "staging"
+    db_path = data_dir / "jobqueue.db"
+    orig_attrs = {
+        (srv_config, "DATA_DIR"): srv_config.DATA_DIR,
+        (srv_config, "STAGING_DIR"): srv_config.STAGING_DIR,
+        (srv_config, "DEMO_ROOT"): srv_config.DEMO_ROOT,
+        (srv_config, "DB_PATH"): srv_config.DB_PATH,
+        (srv_db, "DB_PATH"): srv_db.DB_PATH,
+        (server_main, "STAGING_DIR"): server_main.STAGING_DIR,
+        (server_main, "DEMO_ROOT"): server_main.DEMO_ROOT,
+        (srv_demo, "DEMO_ROOT"): srv_demo.DEMO_ROOT,
+    }
+    srv_config.DATA_DIR = data_dir
+    srv_config.STAGING_DIR = staging_dir
+    srv_config.DEMO_ROOT = demo_dir
+    srv_config.DB_PATH = db_path
+    srv_db.DB_PATH = db_path
+    server_main.STAGING_DIR = staging_dir
+    server_main.DEMO_ROOT = demo_dir
+    srv_demo.DEMO_ROOT = demo_dir
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    config = uvicorn.Config(server_main.app, host="127.0.0.1", port=port, log_level="warning")
+    uv_server = uvicorn.Server(config)
+    srv_thread = threading.Thread(target=uv_server.run, daemon=True)
+    srv_thread.start()
+
+    # Wait for Master HTTP readiness
+    client = httpx.Client(base_url=base_url, timeout=10.0)
+    for _ in range(50):
+        try:
+            r = client.get("/")
+            if r.status_code == 200:
+                break
+        except Exception:
+            pass
+        time.sleep(0.15)
+    else:
+        raise RuntimeError("Master server failed to start in test fixture")
+
+    # Authenticate client as default admin
+    login_res = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 200, login_res.text
+    admin_token = login_res.json()["user"]["api_token"]
+
+    # Spawn real worker.py subprocess
+    worker_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT_DIR / "worker" / "worker.py"),
+            "--server",
+            base_url,
+            "--scratch",
+            str(worker_scratch),
+            "--worker-id",
+            "win-test-node-1",
+            "--cores",
+            "8",
+            "--poll-interval",
+            "0.4",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+    # Wait until worker registers ONLINE
+    for _ in range(50):
+        workers = client.get("/api/workers").json()["workers"]
+        if any(w["worker_id"] == "win-test-node-1" and w["status"] == "ONLINE" for w in workers):
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Worker failed to register with Master")
+
+    try:
+        yield {
+            "base_url": base_url,
+            "client": client,
+            "admin_token": admin_token,
+            "tmp_root": tmp_root,
+            "worker_scratch": worker_scratch,
+            "demo_dir": demo_dir,
+        }
+    finally:
+        worker_proc.terminate()
+        try:
+            worker_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker_proc.kill()
+        uv_server.should_exit = True
+        srv_thread.join(timeout=5)
+        client.close()
+        for (mod, attr), val in orig_attrs.items():
+            setattr(mod, attr, val)
+
+
+def _wait_for_job(client: httpx.Client, job_id: int, timeout_s: float = 30.0) -> dict:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        res = client.get(f"/api/jobs/{job_id}").json()["job"]
+        if res["status"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
+            return res
+        time.sleep(0.35)
+    raise TimeoutError(f"Job {job_id} did not reach terminal state within {timeout_s}s")
+
+
+def test_worker_registration_and_bootstrap_kits(cluster_env):
+    client: httpx.Client = cluster_env["client"]
+    workers = client.get("/api/workers").json()["workers"]
+    assert len(workers) == 1
+    w = workers[0]
+    assert w["worker_id"] == "win-test-node-1"
+    assert w["cpu_cores"] == 8
+    for solver in ("ansys", "sigrity", "ads", "hspice"):
+        assert solver in w["solvers"]
+
+    # Verify bootstrap downloads return valid zip / ps1
+    r_wk = client.get("/api/bootstrap/worker_kit.zip")
+    assert r_wk.status_code == 200 and len(r_wk.content) > 1000
+    r_cli = client.get("/api/bootstrap/cli_kit.zip")
+    assert r_cli.status_code == 200 and len(r_cli.content) > 1000
+    r_ps1 = client.get("/api/bootstrap/install_worker.ps1")
+    assert r_ps1.status_code == 200 and "worker_kit.zip" in r_ps1.text
+
+
+@pytest.mark.parametrize(
+    "solver,expected_ext",
+    [
+        ("hspice", ".lis"),
+        ("ansys", ".s4p"),
+        ("sigrity", ".snp"),
+        ("ads", ".s2p"),
+    ],
+)
+def test_demo_solvers_dispatch_writeback_and_zero_residue(cluster_env, solver: str, expected_ext: str):
+    client: httpx.Client = cluster_env["client"]
+    worker_scratch: Path = cluster_env["worker_scratch"]
+
+    r = client.post(
+        "/api/demo/create_and_submit",
+        json={
+            "solver": solver,
+            "submit_user": "alice",
+            "operator_host": "OP-WIN-SERVER",
+            "queue": "high",
+            "req_cores": 2,
+            "req_ram_gb": 2.0,
+            "solver_mode": "mock",
+        },
+    )
+    assert r.status_code == 200, r.text
+    job = r.json()["job"]
+    jid = job["job_id"]
+
+    final_job = _wait_for_job(client, jid, timeout_s=30.0)
+    assert final_job["status"] == "SUCCEEDED"
+    assert final_job["return_status"] == "WRITTEN_BACK"
+    assert final_job["cleanup_verified"] is True
+
+    # Confirm returned artifact actually wrote back into the operator's source directory
+    op_dir = Path(final_job["operator_dir"])
+    written_files = [p.name for p in op_dir.iterdir()]
+    assert any(name.endswith(expected_ext) for name in written_files), f"Missing {expected_ext} in {written_files}"
+    assert "_jobqueue_run_summary.json" in written_files
+
+    # Confirm logs & online file preview work
+    logs = client.get(f"/api/jobs/{jid}/logs").json()["logs"]
+    assert len(logs) >= 4
+    preview_target = next(f["path"] for f in final_job["returned_files"] if f["path"].endswith(expected_ext))
+    prev = client.get(f"/api/jobs/{jid}/files/{preview_target}").json()
+    assert not prev["is_binary"] and len(prev["content"]) > 20
+
+    # Strict Zero-Residue Invariant on compute node scratch directory
+    assert list(worker_scratch.iterdir()) == []
+
+
+def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
+    base_url: str = cluster_env["base_url"]
+    tmp_root: Path = cluster_env["tmp_root"]
+    worker_scratch: Path = cluster_env["worker_scratch"]
+    admin_token: str = cluster_env["admin_token"]
+
+    remote_op_dir = tmp_root / "remote_operator_proj"
+    remote_op_dir.mkdir(parents=True, exist_ok=True)
+    (remote_op_dir / "channel_top.sp").write_text("* Remote CLI test\n.tran 1p 1n\n.end\n", encoding="utf-8")
+
+    cli_cfg_path = ROOT_DIR / "cli" / "cli_config.json"
+    had_cfg = cli_cfg_path.exists()
+    old_cfg = cli_cfg_path.read_text(encoding="utf-8") if had_cfg else ""
+    try:
+        login_cmd = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "cli" / "bsub.py"),
+                "login",
+                "-u",
+                "admin",
+                "-p",
+                "admin123",
+                "--server",
+                base_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert login_cmd.returncode == 0, login_cmd.stderr + login_cmd.stdout
+        assert "API token saved" in login_cmd.stdout
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "cli" / "bsub.py"),
+                "submit",
+                "--server",
+                base_url,
+                "-s",
+                "hspice",
+                "-d",
+                str(remote_op_dir),
+                "-e",
+                "channel_top.sp",
+                "-n",
+                "2",
+                "--mode",
+                "mock",
+                "--wait",
+                "--purge-staging",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert "Returned" in res.stdout
+        assert (remote_op_dir / "channel_top.lis").exists()
+        assert (remote_op_dir / "channel_top_waveform.csv").exists()
+
+        # Check bjobs & bhosts CLI commands with explicit --token
+        jobs_cmd = subprocess.run(
+            [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "jobs", "--server", base_url, "--token", admin_token],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert jobs_cmd.returncode == 0 and "CLEAN" in jobs_cmd.stdout
+
+        hosts_cmd = subprocess.run(
+            [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "hosts", "--server", base_url, "--token", admin_token],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert hosts_cmd.returncode == 0 and "ONLINE" in hosts_cmd.stdout
+
+        assert list(worker_scratch.iterdir()) == []
+    finally:
+        if had_cfg:
+            cli_cfg_path.write_text(old_cfg, encoding="utf-8")
+        else:
+            cli_cfg_path.unlink(missing_ok=True)
+
+
+def test_bkill_cancellation_releases_resources_and_zero_residue(cluster_env):
+    client: httpx.Client = cluster_env["client"]
+    worker_scratch: Path = cluster_env["worker_scratch"]
+
+    r = client.post(
+        "/api/demo/create_and_submit",
+        json={
+            "solver": "ansys",
+            "submit_user": "bob",
+            "req_cores": 4,
+            "req_ram_gb": 4.0,
+        },
+    )
+    assert r.status_code == 200
+    jid = r.json()["job"]["job_id"]
+
+    # Wait until RUNNING on compute worker, then issue bkill
+    for _ in range(40):
+        st = client.get(f"/api/jobs/{jid}").json()["job"]["status"]
+        if st == "RUNNING":
+            break
+        time.sleep(0.15)
+
+    kill_res = client.post(f"/api/jobs/{jid}/cancel")
+    assert kill_res.status_code == 200
+
+    final_job = _wait_for_job(client, jid, timeout_s=20.0)
+    assert final_job["status"] == "CANCELLED"
+    assert final_job["cleanup_verified"] is True
+
+    # Confirm cores were released back to 0 and scratch is completely empty
+    workers = client.get("/api/workers").json()["workers"]
+    assert workers[0]["allocated_cores"] == 0
+    assert list(worker_scratch.iterdir()) == []
