@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator
 
+from . import placement
 from .config import DB_PATH, HEARTBEAT_TIMEOUT_SEC, QUEUE_PRIORITY, ensure_directories
 
-ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT")
+ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT", "RECONCILING")
 TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
+
+
+class DispatchConflict(ValueError):
+    """The submitted execution no longer owns the job or node."""
+
+
+class RegistrationRequired(LookupError):
+    """Ask a polling Worker for a fresh capability report."""
 
 
 def _connect() -> sqlite3.Connection:
@@ -157,9 +168,30 @@ def init_db() -> None:
             ("cpu_usage_percent", "REAL"),
             ("cpu_sample_at", "REAL"),
             ("ram_sample_at", "REAL"),
+            ("disk_sample_at", "REAL"),
+            ("poll_at", "REAL"),
+            ("busy_since", "REAL"),
+            ("protocol", "INTEGER NOT NULL DEFAULT 1"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE workers ADD COLUMN {name} {sql_type}")
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+        for name, sql_type in (
+            ("preferred_host", "TEXT NOT NULL DEFAULT ''"),
+            ("solver_version", "TEXT NOT NULL DEFAULT ''"),
+            ("blocked_worker_id", "TEXT NOT NULL DEFAULT ''"),
+            ("blocked_until", "REAL"),
+            ("execution_id", "TEXT NOT NULL DEFAULT ''"),
+            ("contact_at", "REAL"),
+            ("reconcile_from", "TEXT"),
+            ("reconcile_at", "REAL"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {sql_type}")
+        conn.execute(
+            """UPDATE jobs SET contact_at=? WHERE contact_at IS NULL
+               AND status IN ('DISPATCHED','RUNNING','STAGE_OUT')""", (time.time(),)
+        )
 
         # Seed job_id sequence to start at 1001 for an authentic LSF look
         row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone()
@@ -213,6 +245,13 @@ def _decode_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
     machine_cores = _machine_cores(d)
     capacity = min(machine_cores, d["cpu_cores"])
     d["core_capacity"] = capacity
+    d["ram_reserve_gb"] = placement.ram_reserve_gb(d)
+    d["dispatch_ram_gb"] = None if used is None else (
+        max(0, round(d["free_ram_gb"] - d["ram_reserve_gb"], 3))
+        if d["status"] == "ONLINE" and not d["allocated_cores"] else 0
+    )
+    if (d["disk_sample_at"] or 0) < cutoff:
+        d["scratch_free_gb"] = 0.0
     d["available_cores"] = None
     if d["status"] == "DRAINED":
         d["available_cores"] = 0
@@ -226,6 +265,8 @@ def _decode_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
     d = dict(row)
+    # The attempt token is furnished only to the Worker that won the lease.
+    d.pop("execution_id", None)
     d["input_manifest"] = json.loads(d.pop("input_manifest_json") or "{}")
     d["returned_files"] = json.loads(d.pop("returned_files_json") or "[]")
     d["cleanup_verified"] = bool(d["cleanup_verified"])
@@ -248,7 +289,7 @@ def recompute_worker_allocations(conn: sqlite3.Connection, worker_id: str | None
                 COALESCE(SUM(req_ram_gb), 0.0) AS ram
             FROM jobs
             WHERE assigned_worker_id = ?
-              AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT')
+              AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT', 'RECONCILING')
             """,
             (wid,),
         ).fetchone()
@@ -272,9 +313,20 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = conn.execute(
-                "SELECT worker_id, status, cleaned_jobs_count, last_cleanup_path, last_cleanup_at FROM workers WHERE worker_id = ?",
+                "SELECT * FROM workers WHERE worker_id = ?",
                 (wid,),
             ).fetchone()
+            host = payload["hostname"].strip().lower()
+            if not host or not wid.strip():
+                raise DispatchConflict("节点名与 Worker ID 不能为空")
+            if existing and existing["hostname"].strip().lower() != host:
+                raise DispatchConflict("Worker ID 已被其他主机使用")
+            duplicate = conn.execute(
+                "SELECT worker_id FROM workers WHERE lower(trim(hostname))=? AND worker_id<>?",
+                (host, wid),
+            ).fetchone()
+            if duplicate:
+                raise DispatchConflict(f"同一主机已注册为 {duplicate['worker_id']}，请使用原 ID 或移除空闲旧节点")
             status = "DRAINED" if (existing and existing["status"] == "DRAINED") else "ONLINE"
             cleaned_count = existing["cleaned_jobs_count"] if existing else 0
             last_cleanup_path = existing["last_cleanup_path"] if existing else ""
@@ -310,7 +362,7 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                 """,
                 (
                     wid,
-                    payload["hostname"],
+                    host,
                     payload.get("ip_address", "unknown"),
                     payload.get("os_info", "Windows"),
                     int(payload["cpu_cores"]),
@@ -334,6 +386,11 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                     status,
                 ),
             )
+            conn.execute(
+                "UPDATE workers SET protocol=?, poll_at=NULL, disk_sample_at=?, busy_since=? WHERE worker_id=?",
+                (payload.get("protocol", 1), now if "scratch_free_gb" in payload else None,
+                 now if (payload.get("cpu_usage_percent") or 0) >= 90 else None, wid),
+            )
             recompute_worker_allocations(conn, wid)
             row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (wid,)).fetchone()
             conn.execute("COMMIT")
@@ -355,7 +412,12 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
             new_status = "DRAINED" if existing["status"] == "DRAINED" else "ONLINE"
             cpu_at = existing["cpu_sample_at"]
             ram_at = existing["ram_sample_at"]
+            busy_since = existing["busy_since"]
             if "cpu_usage_percent" in payload:
+                if (payload["cpu_usage_percent"] or 0) < 90:
+                    busy_since = None
+                elif not busy_since or (cpu_at or 0) < now - HEARTBEAT_TIMEOUT_SEC:
+                    busy_since = now
                 cpu_at = now if payload["cpu_usage_percent"] is not None else None
             if "free_ram_gb" in payload:
                 ram_at = now if payload["free_ram_gb"] is not None else None
@@ -373,6 +435,7 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
                     total_ram_gb = COALESCE(?, total_ram_gb),
                     free_ram_gb = COALESCE(?, free_ram_gb),
                     scratch_free_gb = COALESCE(?, scratch_free_gb),
+                    disk_sample_at = ?, busy_since = ?,
                     ip_address = COALESCE(?, ip_address),
                     solvers_json = ?,
                     status = ?,
@@ -386,6 +449,8 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
                     payload.get("total_ram_gb"),
                     payload.get("free_ram_gb"),
                     payload.get("scratch_free_gb"),
+                    now if payload.get("scratch_free_gb") is not None else existing["disk_sample_at"],
+                    busy_since,
                     payload.get("ip_address"),
                     solvers_json,
                     new_status,
@@ -429,11 +494,10 @@ def delete_worker(worker_id: str) -> bool:
         conn.execute("BEGIN IMMEDIATE")
         try:
             active = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM jobs WHERE assigned_worker_id = ? AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT')",
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE assigned_worker_id = ? AND status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT', 'RECONCILING')",
                 (worker_id,),
             ).fetchone()["cnt"]
             if active > 0:
-                conn.execute("ROLLBACK")
                 raise ValueError("Cannot remove worker while it has active running jobs.")
             cur = conn.execute("DELETE FROM workers WHERE worker_id = ?", (worker_id,))
             conn.execute("COMMIT")
@@ -445,10 +509,7 @@ def delete_worker(worker_id: str) -> bool:
 
 def list_workers() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM workers ORDER BY CASE status WHEN 'ONLINE' THEN 0 WHEN 'DRAINED' THEN 1 ELSE 2 END, hostname ASC"
-        ).fetchall()
-        return [_decode_worker(r) for r in rows]  # type: ignore[misc]
+        return _workers(conn)
 
 
 def create_job(
@@ -468,6 +529,8 @@ def create_job(
     target_host: str,
     return_mode: str,
     timeout_sec: int,
+    preferred_host: str = "",
+    solver_version: str = "",
 ) -> dict[str, Any]:
     now = time.time()
     prio = QUEUE_PRIORITY.get(queue, 50)
@@ -480,8 +543,8 @@ def create_job(
                     job_name, submit_user, operator_host, operator_dir, submit_mode,
                     queue, priority, solver, solver_mode, entry_file, extra_args,
                     req_cores, req_ram_gb, target_host, return_mode, timeout_sec,
-                    status, return_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?)
+                    status, return_status, created_at, preferred_host, solver_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?, ?, ?)
                 """,
                 (
                     job_name,
@@ -501,6 +564,8 @@ def create_job(
                     return_mode,
                     max(10, int(timeout_sec)),
                     now,
+                    preferred_host.strip(),
+                    solver_version.strip(),
                 ),
             )
             job_id = int(cur.lastrowid)
@@ -518,12 +583,35 @@ def create_job(
             raise
 
 
+def fail_input_package(job_id: int, detail: str) -> None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            changed = conn.execute(
+                """UPDATE jobs SET status='FAILED', exit_code=-1, error_message=?, finished_at=?,
+                   cleanup_verified=1, cleanup_detail='Never dispatched to compute node'
+                   WHERE job_id=? AND status='QUEUED' AND input_zip_path=''""",
+                (detail, time.time(), job_id),
+            )
+            if changed.rowcount:
+                log_job_event(conn, job_id, "FAILED", f"输入准备失败 · {detail}")
+
+
 def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict[str, Any]) -> None:
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            job = conn.execute("SELECT solver, entry_file FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not input_manifest or not Path(input_zip_path).is_file():
+                raise ValueError("输入包为空或不存在")
+            if job["solver"] != "custom" and job["entry_file"] not in input_manifest:
+                key = Path(job["entry_file"]).as_posix().casefold()
+                candidates = [p for p in input_manifest if p.casefold() == key]
+                if len(candidates) != 1:
+                    raise ValueError("输入包中缺少唯一入口文件")
+                conn.execute("UPDATE jobs SET entry_file=? WHERE job_id=? AND input_zip_path=''", (candidates[0], job_id))
             conn.execute(
-                "UPDATE jobs SET input_zip_path = ?, input_manifest_json = ? WHERE job_id = ?",
+                "UPDATE jobs SET input_zip_path = ?, input_manifest_json = ? WHERE job_id = ? AND status='QUEUED' AND input_zip_path=''",
                 (input_zip_path, json.dumps(input_manifest, ensure_ascii=False), job_id),
             )
             conn.execute("COMMIT")
@@ -532,136 +620,206 @@ def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict
             raise
 
 
-def _worker_supports_job(worker: dict[str, Any], job: dict[str, Any]) -> bool:
-    solver = job["solver"]
-    solver_mode = job["solver_mode"]
-    solvers_map = worker.get("solvers", {})
-    if solver == "custom":
-        return True
-    info = solvers_map.get(solver)
-    if not info:
-        return False
-    if solver_mode == "real":
-        return bool(info.get("installed", False))
-    return bool(info.get("installed", False) or info.get("mock_supported", True))
+def _active_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute(
+        """SELECT job_id, assigned_worker_id, assigned_worker_host, submit_user, solver, solver_mode
+           FROM jobs WHERE status IN ('DISPATCHED', 'RUNNING', 'STAGE_OUT', 'RECONCILING')"""
+    )]
 
 
-def lease_job_for_worker(worker_id: str) -> dict[str, Any] | None:
-    """Atomically select and lease the highest-priority eligible QUEUED job for worker_id."""
-    now = time.time()
+def _workers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    # Older databases can contain multiple IDs for one machine. Show and
+    # schedule only the registration that is currently responsible for it.
+    rows = conn.execute("""
+        SELECT * FROM workers
+        ORDER BY (allocated_cores > 0) DESC, (status='DRAINED') DESC, last_heartbeat DESC, worker_id
+    """)
+    nodes: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        worker = _decode_worker(row)
+        if worker:
+            nodes.setdefault(worker["hostname"].strip().casefold(), worker)
+    return sorted(nodes.values(), key=lambda w: (w["status"] != "ONLINE", w["hostname"]))
+
+
+def lease_job_for_worker(worker_id: str, protocol: int = 1) -> dict[str, Any] | None:
+    """Choose globally, commit only the caller's match under the SQLite writer lock."""
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            w_row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
-            if w_row is None:
-                conn.execute("ROLLBACK")
+        with conn:
+            now = time.time()
+            worker = conn.execute("SELECT * FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+            if worker is None or worker["protocol"] < protocol:
+                raise RegistrationRequired(worker_id)
+            if worker["status"] != "ONLINE" or worker["protocol"] != protocol:
                 return None
-            worker = _decode_worker(w_row)
-            assert worker is not None
-
-            conn.execute("UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?", (now, worker_id))
-            if worker["status"] != "ONLINE":
-                conn.execute("COMMIT")
+            # Polling never makes a missing hardware report fresh.
+            conn.execute("UPDATE workers SET poll_at=? WHERE worker_id=?", (now, worker_id))
+            waiting = [_decode_job(row) for row in conn.execute(
+                "SELECT * FROM jobs WHERE status='QUEUED' AND cancel_requested=0 AND input_zip_path<>''"
+            )]
+            if not waiting:
                 return None
-
-            recompute_worker_allocations(conn, worker_id)
-            w_row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
-            worker = _decode_worker(w_row)
-            assert worker is not None
-
-            avail_cores = int(worker["cpu_cores"]) - int(worker["allocated_cores"])
-            avail_ram = float(worker["total_ram_gb"]) - float(worker["allocated_ram_gb"])
-            if avail_cores <= 0 or avail_ram <= 0:
-                conn.execute("COMMIT")
-                return None
-
-            queued_rows = conn.execute(
-                """
-                SELECT * FROM jobs
-                WHERE status = 'QUEUED' AND cancel_requested = 0
-                ORDER BY priority DESC, created_at ASC
-                """
-            ).fetchall()
-
-            chosen: dict[str, Any] | None = None
-            for jr in queued_rows:
-                job = _decode_job(jr)
-                assert job is not None
-                target = (job.get("target_host") or "").strip().lower()
-                if target and target not in (worker["hostname"].lower(), worker["worker_id"].lower()):
-                    continue
-                if not _worker_supports_job(worker, job):
-                    continue
-                if int(job["req_cores"]) > avail_cores:
-                    continue
-                if float(job["req_ram_gb"]) > avail_ram + 0.01:
-                    continue
-                chosen = job
-                break
-
+            nodes = _workers(conn)
+            picks = placement.plan(waiting, nodes, _active_jobs(conn), now)
+            chosen = next((job for job in waiting if picks.get(job["job_id"]) == worker_id), None)
             if chosen is None:
-                conn.execute("COMMIT")
                 return None
 
-            jid = int(chosen["job_id"])
+            jid = chosen["job_id"]
+            execution_id = secrets.token_hex(16) if protocol >= 2 else ""
+            try:
+                scratch = placement.scratch_required_gb(chosen)
+            except OSError:
+                return None
             conn.execute(
-                """
-                UPDATE jobs SET
-                    status = 'DISPATCHED',
-                    assigned_worker_id = ?,
-                    assigned_worker_host = ?,
-                    dispatched_at = ?
-                WHERE job_id = ?
-                """,
-                (worker_id, worker["hostname"], now, jid),
+                """UPDATE jobs SET status='DISPATCHED', assigned_worker_id=?, assigned_worker_host=?,
+                       dispatched_at=?, execution_id=?, contact_at=?, blocked_worker_id='', blocked_until=NULL
+                   WHERE job_id=? AND status='QUEUED' AND cancel_requested=0""",
+                (worker_id, worker["hostname"], now, execution_id, now, jid),
             )
             recompute_worker_allocations(conn, worker_id)
-            log_job_event(conn, jid, "DISPATCHED", f"Leased to compute node {worker['hostname']} ({worker_id})")
-            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (jid,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_job(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+            node = next(w for w in nodes if w["worker_id"] == worker_id)
+            reason = "严格指定" if chosen["target_host"] else "自动选机"
+            if chosen["preferred_host"]:
+                preferred = chosen["preferred_host"].casefold()
+                reason = "偏好主机" if preferred in (worker_id.casefold(), worker["hostname"].casefold()) else "偏好主机不可用或已分配，自动改派"
+            log_job_event(conn, jid, "DISPATCHED", (
+                f"{reason} · {worker['hostname']} · 整机独占 · "
+                f"可派 {node['core_capacity']} 核 / {node['dispatch_ram_gb']:g} GB"
+            ))
+            result = _decode_job(conn.execute("SELECT * FROM jobs WHERE job_id=?", (jid,)).fetchone())
+            result.update(execution_id=execution_id, ram_reserve_gb=node["ram_reserve_gb"],
+                          worker_core_limit=node["core_capacity"], scratch_required_gb=scratch)
+            return result
 
 
-def mark_job_started(job_id: int, worker_id: str) -> dict[str, Any] | None:
-    now = time.time()
+def _assert_attempt(row: sqlite3.Row, execution_id: str, worker_id: str | None = None) -> str:
+    if (row["status"] not in ACTIVE_ALLOC_STATUSES or row["execution_id"] != execution_id
+            or (worker_id is not None and row["assigned_worker_id"] != worker_id)):
+        raise DispatchConflict("执行编号、执行节点或任务状态已变化")
+    return row["reconcile_from"] if row["status"] == "RECONCILING" else row["status"]
+
+
+def _resume(conn: sqlite3.Connection, row: sqlite3.Row, phase: str) -> None:
+    if row["status"] == "RECONCILING":
+        log_job_event(conn, row["job_id"], "RECONNECTED", "原执行重新连接")
+    conn.execute(
+        "UPDATE jobs SET status=?, reconcile_from=NULL, reconcile_at=NULL, contact_at=? WHERE job_id=?",
+        (phase, time.time(), row["job_id"]),
+    )
+
+
+def input_for_execution(job_id: int, execution_id: str) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        _assert_attempt(row, execution_id)
+        return row["input_zip_path"]
+
+
+def mark_job_started(job_id: int, worker_id: str, execution_id: str = "") -> dict[str, Any] | None:
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        with conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
-                conn.execute("ROLLBACK")
                 return None
-            if row["status"] in TERMINAL_STATUSES:
-                conn.execute("COMMIT")
+            phase = _assert_attempt(row, execution_id, worker_id)
+            if phase != "DISPATCHED":
+                raise DispatchConflict("该任务已确认启动，不可再次启动")
+            if row["cancel_requested"]:
                 return _decode_job(row)
+            _resume(conn, row, "RUNNING")
+            conn.execute("UPDATE jobs SET started_at=? WHERE job_id=?", (time.time(), job_id))
+            log_job_event(conn, job_id, "RUNNING", f"Execution started on {row['assigned_worker_host']}")
+            return _decode_job(conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
+
+
+def _requeue(conn: sqlite3.Connection, row: sqlite3.Row, reason: str, retry: bool) -> None:
+    conn.execute(
+        """UPDATE jobs SET status='QUEUED', assigned_worker_id=NULL, assigned_worker_host=NULL,
+           dispatched_at=NULL, started_at=NULL, execution_id='', contact_at=NULL,
+           reconcile_from=NULL, reconcile_at=NULL, blocked_worker_id=?, blocked_until=?,
+           retry_count=retry_count+? WHERE job_id=?""",
+        (row["assigned_worker_id"], time.time() + 15, int(retry), row["job_id"]),
+    )
+    log_job_event(conn, row["job_id"], "REQUEUED", reason)
+
+
+def release_before_start(job_id: int, execution_id: str, worker_id: str, reason: str,
+                         free_ram_gb: float | None, scratch_free_gb: float | None) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            if not execution_id or _assert_attempt(row, execution_id, worker_id) != "DISPATCHED":
+                raise DispatchConflict("仅允许启动前复检退回")
+            now = time.time()
             conn.execute(
-                "UPDATE jobs SET status = 'RUNNING', started_at = COALESCE(started_at, ?) WHERE job_id = ? AND assigned_worker_id = ?",
-                (now, job_id, worker_id),
+                """UPDATE workers SET free_ram_gb=COALESCE(?,free_ram_gb), ram_sample_at=?,
+                   scratch_free_gb=COALESCE(?,scratch_free_gb), disk_sample_at=? WHERE worker_id=?""",
+                (free_ram_gb, now if free_ram_gb is not None else None,
+                 scratch_free_gb, now if scratch_free_gb is not None else None, worker_id),
             )
-            log_job_event(conn, job_id, "RUNNING", f"Execution started on {row['assigned_worker_host'] or worker_id}")
-            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_job(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+            if row["cancel_requested"]:
+                conn.execute(
+                    """UPDATE jobs SET status='CANCELLED', finished_at=?, exit_code=130,
+                       reconcile_from=NULL, reconcile_at=NULL WHERE job_id=?""", (now, job_id)
+                )
+                log_job_event(conn, job_id, "CANCELLED", "启动复检阶段收到取消")
+            else:
+                _requeue(conn, row, f"{worker_id} 复检退回 · {reason}", False)
+            recompute_worker_allocations(conn, worker_id)
+            return _decode_job(conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
 
 
-def append_job_logs(job_id: int, lines: list[dict[str, Any]]) -> dict[str, Any] | None:
+def resolve_execution(job_id: int, action: str, reconcile_at: float, admin: str) -> dict[str, Any] | None:
+    """Only an explicit operator check may release an uncontactable execution."""
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            if row["status"] != "RECONCILING" or row["reconcile_at"] != reconcile_at:
+                raise DispatchConflict("待核实记录已变化，请刷新后重新确认")
+            note = f"{admin} 已确认 {row['assigned_worker_host']} 的原执行已停止"
+            if row["cancel_requested"] or action == "fail":
+                status = "CANCELLED" if row["cancel_requested"] else "FAILED"
+                conn.execute(
+                    """UPDATE jobs SET status=?, error_message=?, finished_at=?, reconcile_from=NULL,
+                       reconcile_at=NULL WHERE job_id=?""", (status, note, time.time(), job_id)
+                )
+                log_job_event(conn, job_id, status, note)
+            else:
+                if action != "requeue" or row["reconcile_from"] == "STAGE_OUT":
+                    raise DispatchConflict("已进入结果回写，不能重新排队")
+                if not Path(row["input_zip_path"]).is_file():
+                    raise DispatchConflict("输入包不存在，不能重新排队")
+                _requeue(conn, row, note, True)
+            recompute_worker_allocations(conn, row["assigned_worker_id"])
+            return _decode_job(conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
+
+
+def append_job_logs(job_id: int, lines: list[dict[str, Any]], execution_id: str = "") -> dict[str, Any] | None:
     now = time.time()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT status, cancel_requested, assigned_worker_id FROM jobs WHERE job_id = ?",
+                """SELECT job_id, status, reconcile_from, execution_id, cancel_requested, assigned_worker_id,
+                          result_zip_path FROM jobs WHERE job_id = ?""",
                 (job_id,),
             ).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
                 return None
+            phase = _assert_attempt(row, execution_id)
+            _resume(conn, row, phase)
             if row["assigned_worker_id"]:
                 conn.execute(
                     """
@@ -686,10 +844,25 @@ def append_job_logs(job_id: int, lines: list[dict[str, Any]]) -> dict[str, Any] 
                     ],
                 )
             conn.execute("COMMIT")
-            return {"status": row["status"], "cancel_requested": bool(row["cancel_requested"])}
+            return {"status": phase, "cancel_requested": bool(row["cancel_requested"]),
+                    "result_published": bool(row["result_zip_path"])}
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+def begin_result_writeback(job_id: int, execution_id: str = "") -> bool:
+    """Serialize result publication against cancel_job before writing any operator files."""
+    with get_conn() as conn:
+        changed = conn.execute(
+            """
+            UPDATE jobs SET status='STAGE_OUT', reconcile_from=NULL, reconcile_at=NULL, contact_at=?
+            WHERE job_id=? AND execution_id=? AND cancel_requested=0 AND
+                  (status='RUNNING' OR (status='RECONCILING' AND reconcile_from='RUNNING'))
+            """,
+            (time.time(), job_id, execution_id),
+        )
+        return changed.rowcount == 1
 
 
 def set_job_result_archive(
@@ -698,6 +871,7 @@ def set_job_result_archive(
     returned_files: list[dict[str, Any]],
     return_status: str,
     writeback_detail: str = "",
+    execution_id: str = "",
 ) -> dict[str, Any] | None:
     now = time.time()
     with get_conn() as conn:
@@ -707,6 +881,9 @@ def set_job_result_archive(
             if row is None:
                 conn.execute("ROLLBACK")
                 return None
+            if _assert_attempt(row, execution_id) != "STAGE_OUT":
+                raise DispatchConflict("此执行不能回写结果")
+            _resume(conn, row, "STAGE_OUT")
             returned_at = now if return_status == "WRITTEN_BACK" else row["returned_at"]
             conn.execute(
                 """
@@ -748,6 +925,7 @@ def complete_job(
     cleanup_verified: bool,
     cleanup_detail: str,
     scratch_path_cleaned: str = "",
+    execution_id: str = "",
 ) -> dict[str, Any] | None:
     now = time.time()
     with get_conn() as conn:
@@ -758,14 +936,17 @@ def complete_job(
                 conn.execute("ROLLBACK")
                 return None
 
+            _assert_attempt(row, execution_id, worker_id)
             effective_status = final_status
-            if row["cancel_requested"] and final_status != "SUCCEEDED":
+            if row["cancel_requested"]:
                 effective_status = "CANCELLED"
 
             conn.execute(
                 """
                 UPDATE jobs SET
                     status = ?,
+                    reconcile_from = NULL,
+                    reconcile_at = NULL,
                     exit_code = ?,
                     error_message = ?,
                     cleanup_verified = ?,
@@ -819,7 +1000,7 @@ def cancel_job(job_id: int) -> dict[str, Any] | None:
             if row is None:
                 conn.execute("ROLLBACK")
                 return None
-            if row["status"] in TERMINAL_STATUSES:
+            if row["status"] in TERMINAL_STATUSES or "STAGE_OUT" in (row["status"], row["reconcile_from"]) or row["cancel_requested"]:
                 conn.execute("COMMIT")
                 return _decode_job(row)
             if row["status"] == "QUEUED":
@@ -874,41 +1055,9 @@ def acknowledge_job_return(job_id: int, return_status: str = "PULLED_BY_CLI", pu
             raise
 
 
-def diagnose_queue_reason(job: dict[str, Any], workers: list[dict[str, Any]]) -> str:
-    """Return a concise explanation for why a QUEUED job has not been leased yet."""
-    if job.get("status") != "QUEUED":
-        return ""
-    online = [w for w in workers if w.get("status") == "ONLINE"]
-    if not online:
-        return "暂无在线计算节点 (ONLINE)"
-
-    target = (job.get("target_host") or "").strip().lower()
-    if target:
-        candidates = [w for w in online if target in (w["hostname"].lower(), w["worker_id"].lower())]
-        if not candidates:
-            return f"指定节点 {job.get('target_host')} 未在线或已暂停分发"
-    else:
-        candidates = online
-
-    solver = job["solver"]
-    solver_mode = job.get("solver_mode", "auto")
-    capable = [w for w in candidates if _worker_supports_job(w, job)]
-    if not capable:
-        if solver_mode == "real":
-            return f"在线节点未检测到 {solver.upper()} 真实求解器 (REAL)"
-        return f"在线节点不支持求解器 {solver.upper()}"
-
-    req_cores = int(job["req_cores"])
-    req_ram = float(job["req_ram_gb"])
-    has_cores = [w for w in capable if (int(w["cpu_cores"]) - int(w["allocated_cores"])) >= req_cores]
-    if not has_cores:
-        return f"等待空闲 CPU 核数 >= {req_cores}C"
-
-    has_ram = [w for w in has_cores if (float(w["total_ram_gb"]) - float(w["allocated_ram_gb"])) >= req_ram - 0.01]
-    if not has_ram:
-        return f"等待空闲内存 >= {req_ram:g}G"
-
-    return "等待调度器下一轮派发..."
+def diagnose_queue_reason(job: dict[str, Any], workers: list[dict[str, Any]],
+                          active: list[dict[str, Any]] | None = None) -> str:
+    return placement.reason(job, workers, active or [], time.time())
 
 
 def get_job(job_id: int) -> dict[str, Any] | None:
@@ -916,8 +1065,7 @@ def get_job(job_id: int) -> dict[str, Any] | None:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         job = _decode_job(row)
         if job and job["status"] == "QUEUED":
-            workers = [_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()]
-            job["queue_reason"] = diagnose_queue_reason(job, [w for w in workers if w])
+                job["queue_reason"] = diagnose_queue_reason(job, _workers(conn), _active_jobs(conn))
         elif job:
             job["queue_reason"] = ""
         return job
@@ -951,10 +1099,11 @@ def list_jobs(
         ).fetchall()
         jobs = [_decode_job(r) for r in rows]
         if any(j and j["status"] == "QUEUED" for j in jobs):
-            workers = [w for w in (_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()) if w]
+            workers = _workers(conn)
+            active = _active_jobs(conn)
             for j in jobs:
                 if j:
-                    j["queue_reason"] = diagnose_queue_reason(j, workers) if j["status"] == "QUEUED" else ""
+                    j["queue_reason"] = diagnose_queue_reason(j, workers, active) if j["status"] == "QUEUED" else ""
         else:
             for j in jobs:
                 if j:
@@ -1030,7 +1179,8 @@ def get_cluster_overview(workers: list[dict[str, Any]] | None = None) -> dict[st
             "jobs_queued": status_counts.get("QUEUED", 0),
             "jobs_running": status_counts.get("DISPATCHED", 0)
             + status_counts.get("RUNNING", 0)
-            + status_counts.get("STAGE_OUT", 0),
+            + status_counts.get("STAGE_OUT", 0)
+            + status_counts.get("RECONCILING", 0),
             "jobs_succeeded": status_counts.get("SUCCEEDED", 0),
             "jobs_failed": status_counts.get("FAILED", 0),
             "jobs_cancelled": status_counts.get("CANCELLED", 0),

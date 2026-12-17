@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
-import shutil
 import socket
 import sqlite3
 import string
@@ -19,8 +19,9 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from worker.worker import validate_aedt_args
 
-from . import auth, bootstrap, db, demo_templates, scheduler, storage
+from . import auth, bootstrap, db, demo_templates, placement, scheduler, storage
 from .config import (
     DEMO_ROOT,
     PORT,
@@ -36,6 +37,7 @@ from .config import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    placement.validate_settings()
     ensure_directories()
     db.init_db()
     stop_event = asyncio.Event()
@@ -56,6 +58,11 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.exception_handler(db.DispatchConflict)
+async def dispatch_conflict(_request: Request, exc: db.DispatchConflict) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Schemas
 # ---------------------------------------------------------------------------
@@ -67,6 +74,7 @@ class WorkerMetrics(BaseModel):
 
 
 class WorkerRegisterReq(WorkerMetrics):
+    protocol: int = Field(1, ge=1, le=2)
     worker_id: str
     hostname: str
     ip_address: str = ""
@@ -76,20 +84,37 @@ class WorkerRegisterReq(WorkerMetrics):
     logical_cores: int | None = Field(None, ge=1)
     total_ram_gb: float = Field(16.0, gt=0, allow_inf_nan=False)
     scratch_root: str = ""
-    scratch_free_gb: float = 0.0
+    scratch_free_gb: float = Field(0.0, ge=0, allow_inf_nan=False)
     solvers: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
 
 
 class WorkerHeartbeatReq(WorkerMetrics):
     total_ram_gb: float | None = Field(None, gt=0, allow_inf_nan=False)
-    scratch_free_gb: float | None = None
+    scratch_free_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
     ip_address: str | None = None
     solvers: dict[str, Any] | None = None
 
 
 class WorkerDrainReq(BaseModel):
     drained: bool
+
+
+class LeaseReq(BaseModel):
+    protocol: int = Field(1, ge=1, le=2)
+
+
+class ReleaseReq(BaseModel):
+    worker_id: str
+    reason: str = Field(min_length=1, max_length=1024)
+    free_ram_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
+    scratch_free_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
+
+
+class ResolveReq(BaseModel):
+    action: str
+    confirmed_stopped: bool = False
+    reconcile_at: float
 
 
 class SubmitPathReq(BaseModel):
@@ -105,6 +130,8 @@ class SubmitPathReq(BaseModel):
     req_cores: int = 2
     req_ram_gb: float = 4.0
     target_host: str = ""
+    preferred_host: str = ""
+    solver_version: str = ""
     return_mode: str = "outputs_only"
     timeout_sec: int = 3600
 
@@ -117,6 +144,8 @@ class DemoSubmitReq(BaseModel):
     req_cores: int = 2
     req_ram_gb: float = 2.0
     target_host: str = ""
+    preferred_host: str = ""
+    solver_version: str = ""
     solver_mode: str = "mock"
 
 
@@ -204,6 +233,21 @@ def _validate_job_params(solver: str, queue: str, solver_mode: str, return_mode:
         raise HTTPException(status_code=400, detail="solver_mode must be auto, real, or mock")
     if return_mode not in ("outputs_only", "full_workspace"):
         raise HTTPException(status_code=400, detail="return_mode must be outputs_only or full_workspace")
+
+
+def _validate_resources(solver: str, mode: str, cores: int, ram: float, host: str,
+                        preferred: str, version: str, args: str) -> None:
+    if cores < 1 or cores > 2**31 - 1 or not math.isfinite(ram) or ram < 0.5:
+        raise HTTPException(400, "申请资源至少为 1 核、0.5 GB")
+    if host.strip() and preferred.strip():
+        raise HTTPException(400, "指定主机和偏好主机不能同时设置")
+    if version.strip() and (solver != "ansys" or mode == "mock"):
+        raise HTTPException(400, "版本筛选仅适用于真实 AEDT 作业")
+    if solver == "ansys" and mode != "mock":
+        try:
+            validate_aedt_args(args)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 def _job_staging_dir(job_id: int) -> Path:
@@ -422,6 +466,7 @@ def api_overview(
     workers = db.list_workers()
     return {
         "master_hostname": socket.gethostname(),
+        "scheduler_protocol": 2,
         "lan_ips": lan_ips,
         "recommended_url": f"http://{primary_ip}:{PORT}",
         "request_base_url": _infer_master_url(request),
@@ -519,8 +564,11 @@ def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Reque
 
 
 @app.post("/api/workers/{worker_id}/lease")
-def api_worker_lease(worker_id: str) -> dict[str, Any]:
-    job = db.lease_job_for_worker(worker_id)
+def api_worker_lease(worker_id: str, req: LeaseReq | None = None) -> dict[str, Any]:
+    try:
+        job = db.lease_job_for_worker(worker_id, req.protocol if req else 1)
+    except db.RegistrationRequired as exc:
+        raise HTTPException(404, "Worker must re-register with this Master") from exc
     return {"job": job}
 
 
@@ -570,6 +618,8 @@ def api_submit_path(
     solver_mode = req.solver_mode.lower().strip()
     return_mode = req.return_mode.lower().strip()
     _validate_job_params(solver, queue, solver_mode, return_mode)
+    _validate_resources(solver, solver_mode, req.req_cores, req.req_ram_gb, req.target_host,
+                        req.preferred_host, req.solver_version, req.extra_args)
 
     try:
         proj_dir = storage.validate_operator_path(req.operator_dir, allow_create=False)
@@ -582,7 +632,7 @@ def api_submit_path(
     entry_path = (proj_dir / entry_rel).resolve()
     if not entry_path.is_relative_to(proj_dir):
         raise HTTPException(status_code=400, detail="entry_file escapes project directory")
-    if solver != "custom" and not entry_path.exists():
+    if solver != "custom" and not entry_path.is_file():
         raise HTTPException(status_code=400, detail=f"Entry file not found in {proj_dir}: {entry_rel}")
 
     job_name = req.job_name.strip() or f"{solver}_{Path(entry_rel).stem}"
@@ -597,18 +647,24 @@ def api_submit_path(
         queue=queue,
         solver=solver,
         solver_mode=solver_mode,
-        entry_file=entry_rel.replace("\\", "/"),
+        entry_file=entry_rel if solver == "custom" else entry_path.relative_to(proj_dir).as_posix(),
         extra_args=req.extra_args.strip(),
         req_cores=req.req_cores,
         req_ram_gb=req.req_ram_gb,
         target_host=req.target_host,
+        preferred_host=req.preferred_host,
+        solver_version=req.solver_version,
         return_mode=return_mode,
         timeout_sec=req.timeout_sec,
     )
     jid = int(job["job_id"])
     input_zip = _job_staging_dir(jid) / "input.zip"
-    manifest = storage.pack_directory_to_zip(proj_dir, input_zip)
-    db.set_job_input_package(jid, str(input_zip), manifest)
+    try:
+        manifest = storage.pack_directory_to_zip(proj_dir, input_zip)
+        db.set_job_input_package(jid, str(input_zip), manifest)
+    except Exception as exc:
+        db.fail_input_package(jid, str(exc))
+        raise HTTPException(status_code=400, detail=f"工程打包失败，{exc}") from exc
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
 
@@ -635,6 +691,8 @@ def api_demo_create_and_submit(
         req_cores=req.req_cores,
         req_ram_gb=req.req_ram_gb,
         target_host=req.target_host,
+        preferred_host=req.preferred_host,
+        solver_version=req.solver_version,
         return_mode="outputs_only",
     )
     return api_submit_path(sub_req, current_user)
@@ -656,6 +714,8 @@ async def api_submit_upload(
     req_cores: int = Form(default=2),
     req_ram_gb: float = Form(default=4.0),
     target_host: str = Form(default=""),
+    preferred_host: str = Form(default=""),
+    solver_version: str = Form(default=""),
     return_mode: str = Form(default="outputs_only"),
     timeout_sec: int = Form(default=3600),
     relative_paths: str = Form(default="[]"),
@@ -667,6 +727,8 @@ async def api_submit_upload(
     mode_l = solver_mode.lower().strip()
     ret_l = return_mode.lower().strip()
     _validate_job_params(solver_l, queue_l, mode_l, ret_l)
+    _validate_resources(solver_l, mode_l, req_cores, req_ram_gb, target_host,
+                        preferred_host, solver_version, extra_args)
 
     if archive is None and not files:
         raise HTTPException(status_code=400, detail="Provide either archive (.zip) or uploaded project files.")
@@ -690,6 +752,8 @@ async def api_submit_upload(
         req_cores=req_cores,
         req_ram_gb=req_ram_gb,
         target_host=target_host,
+        preferred_host=preferred_host,
+        solver_version=solver_version,
         return_mode=ret_l,
         timeout_sec=timeout_sec,
     )
@@ -719,19 +783,11 @@ async def api_submit_upload(
                 data = await up.read()
                 items.append((str(rel), data))
             manifest = storage.pack_uploaded_files_to_zip(items, input_zip)
+        db.set_job_input_package(jid, str(input_zip), manifest)
     except Exception as exc:
-        db.complete_job(
-            jid,
-            worker_id="",
-            final_status="FAILED",
-            exit_code=-1,
-            error_message=f"Upload packaging failed: {exc}",
-            cleanup_verified=True,
-            cleanup_detail="Failed during staging",
-        )
+        db.fail_input_package(jid, str(exc))
         raise HTTPException(status_code=400, detail=f"Upload packaging failed: {exc}") from exc
 
-    db.set_job_input_package(jid, str(input_zip), manifest)
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
 
@@ -773,31 +829,53 @@ def api_cancel_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _assert_job_owner_or_admin(existing, current_user)
     job = db.cancel_job(job_id)
+    if job and "STAGE_OUT" in (job["status"], job["reconcile_from"]):
+        raise HTTPException(status_code=409, detail="求解已结束，正在写回结果，无法再终止")
     return {"job": job}
 
 
 @app.get("/api/jobs/{job_id}/input.zip")
-def api_download_input_zip(job_id: int) -> FileResponse:
-    job = db.get_job(job_id)
-    if job is None:
+def api_download_input_zip(job_id: int, execution_id: str = "") -> FileResponse:
+    path = db.input_for_execution(job_id, execution_id)
+    if path is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    p = Path(job["input_zip_path"])
-    if not p.exists():
+    p = Path(path)
+    if not p.is_file():
         raise HTTPException(status_code=404, detail="Input archive missing")
     return FileResponse(str(p), media_type="application/zip", filename=f"job_{job_id}_input.zip")
 
 
 @app.post("/api/jobs/{job_id}/started")
-def api_job_started(job_id: int, req: JobStartedReq) -> dict[str, Any]:
-    job = db.mark_job_started(job_id, req.worker_id)
+def api_job_started(job_id: int, req: JobStartedReq, execution_id: str = "") -> dict[str, Any]:
+    job = db.mark_job_started(job_id, req.worker_id, execution_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return {"job": job}
 
 
+@app.post("/api/jobs/{job_id}/release")
+def api_job_release(job_id: int, req: ReleaseReq, execution_id: str) -> dict[str, Any]:
+    job = db.release_before_start(job_id, execution_id, req.worker_id, req.reason,
+                                  req.free_ram_gb, req.scratch_free_gb)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return {"job": job}
+
+
+@app.post("/api/jobs/{job_id}/resolve")
+def api_job_resolve(job_id: int, req: ResolveReq,
+                    admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
+    if not req.confirmed_stopped or req.action not in ("requeue", "fail"):
+        raise HTTPException(400, "请确认原执行已停止并指定处理方式")
+    job = db.resolve_execution(job_id, req.action, req.reconcile_at, admin["username"])
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return {"job": job}
+
+
 @app.post("/api/jobs/{job_id}/logs")
-def api_append_logs(job_id: int, req: JobLogBatchReq) -> dict[str, Any]:
-    res = db.append_job_logs(job_id, req.lines)
+def api_append_logs(job_id: int, req: JobLogBatchReq, execution_id: str = "") -> dict[str, Any]:
+    res = db.append_job_logs(job_id, req.lines, execution_id)
     if res is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return res
@@ -824,24 +902,31 @@ def api_get_logs(
 
 
 @app.post("/api/jobs/{job_id}/result")
-async def api_upload_result(job_id: int, archive: UploadFile = File(...)) -> dict[str, Any]:
+async def api_upload_result(job_id: int, archive: UploadFile = File(...), execution_id: str = "") -> dict[str, Any]:
     job = db.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    if job["cancel_requested"]:
+        raise HTTPException(status_code=409, detail="Job cancelled before result upload")
+    db.input_for_execution(job_id, execution_id)
     staging = _job_staging_dir(job_id)
     result_zip = staging / "result.zip"
-    tmp_zip = staging / "result.zip.part"
+    # Keep concurrent/stale uploads separate until the winning attempt has
+    # atomically entered STAGE_OUT. Never use a client identifier as a path.
+    with tempfile.NamedTemporaryFile(dir=staging, suffix=".part", delete=False) as out:
+        tmp_zip = Path(out.name)
+    try:
+        with tmp_zip.open("wb") as f:
+            while chunk := await archive.read(1024 * 1024):
+                f.write(chunk)
+        files_meta = await asyncio.to_thread(storage.list_zip_files, tmp_zip)
+        if not db.begin_result_writeback(job_id, execution_id):
+            raise HTTPException(status_code=409, detail="Job no longer accepts results")
+        tmp_zip.replace(result_zip)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
 
-    with tmp_zip.open("wb") as f:
-        while True:
-            chunk = await archive.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-    shutil.move(str(tmp_zip), str(result_zip))
-
-    files_meta = storage.list_zip_files(result_zip)
     return_status = "READY_FOR_DOWNLOAD"
     writeback_detail = ""
 
@@ -849,19 +934,19 @@ async def api_upload_result(job_id: int, archive: UploadFile = File(...)) -> dic
     if job["submit_mode"] == "server_path" and job["operator_dir"]:
         try:
             op_dir = Path(job["operator_dir"])
-            extracted = storage.inspect_and_extract_zip_safely(result_zip, op_dir)
+            extracted = await asyncio.to_thread(storage.inspect_and_extract_zip_safely, result_zip, op_dir)
             return_status = "WRITTEN_BACK"
             writeback_detail = f"Extracted {len(extracted)} files into {op_dir}"
         except Exception as exc:
             return_status = "WRITEBACK_FAILED"
             writeback_detail = f"Auto write-back error: {exc}"
 
-    updated = db.set_job_result_archive(job_id, str(result_zip), files_meta, return_status, writeback_detail)
+    updated = db.set_job_result_archive(job_id, str(result_zip), files_meta, return_status, writeback_detail, execution_id)
     return {"job": updated, "returned_files": files_meta}
 
 
 @app.post("/api/jobs/{job_id}/complete")
-def api_complete_job(job_id: int, req: JobCompleteReq) -> dict[str, Any]:
+def api_complete_job(job_id: int, req: JobCompleteReq, execution_id: str = "") -> dict[str, Any]:
     status_upper = req.status.upper().strip()
     if status_upper not in ("SUCCEEDED", "FAILED", "CANCELLED"):
         raise HTTPException(status_code=400, detail="status must be SUCCEEDED, FAILED, or CANCELLED")
@@ -875,6 +960,7 @@ def api_complete_job(job_id: int, req: JobCompleteReq) -> dict[str, Any]:
         cleanup_verified=req.cleanup_verified,
         cleanup_detail=req.cleanup_detail,
         scratch_path_cleaned=req.scratch_path_cleaned,
+        execution_id=execution_id,
     )
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")

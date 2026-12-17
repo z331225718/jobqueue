@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import glob
 import hashlib
+import http.client
 import json
 import math
 import mimetypes
 import os
 import platform
+import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import string
@@ -30,9 +34,12 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -40,7 +47,9 @@ from typing import Any, Iterator
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.2"
+WORKER_VERSION = "2.5"
+_INSTANCE_NAME = "JobQueue.ComputeWorker.v1"
+_PUBLICATION_WAIT_SEC = 600.0
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "server_url": "http://127.0.0.1:8000",
@@ -287,14 +296,18 @@ class WinJobObject:
     def __init__(self) -> None:
         self.handle: Any = None
 
-    def attach(self, pid: int) -> None:
+    def attach(self, pid: int) -> bool:
         if os.name != "nt":
-            return
+            return False
+        hjob = None
         try:
-            kernel32 = ctypes.windll.kernel32
-            hjob = kernel32.CreateJobObjectW(None, None)
+            # ctypes otherwise assumes 32-bit integer return values for HANDLEs.
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            hjob = ctypes.c_void_p(kernel32.CreateJobObjectW(None, None))
             if not hjob:
-                return
+                return False
 
             class _BASIC(ctypes.Structure):
                 _fields_ = [
@@ -310,7 +323,7 @@ class WinJobObject:
                 ]
 
             class _IO_COUNTERS(ctypes.Structure):
-                _fields_ = [("ReadOperationCount", ctypes.c_ulonglong)] * 6
+                _fields_ = [("values", ctypes.c_ulonglong * 6)]
 
             class _EXTENDED(ctypes.Structure):
                 _fields_ = [
@@ -324,27 +337,71 @@ class WinJobObject:
 
             info = _EXTENDED()
             info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            kernel32.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info))
-            PROCESS_ALL_ACCESS = 0x1F0FFF
-            hproc = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
-            if hproc:
-                kernel32.AssignProcessToJobObject(hjob, hproc)
+            if not kernel32.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return False
+            # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            hproc = ctypes.c_void_p(kernel32.OpenProcess(0x0101, False, pid))
+            if not hproc:
+                return False
+            try:
+                if not kernel32.AssignProcessToJobObject(hjob, hproc):
+                    return False
+            finally:
                 kernel32.CloseHandle(hproc)
             self.handle = hjob
-        except Exception:
+            return True
+        finally:
+            if hjob and not self.handle:
+                kernel32.CloseHandle(hjob)
+
+    def terminate_and_close(self) -> bool:
+        if os.name != "nt" or not self.handle:
+            return False
+        kernel32 = ctypes.windll.kernel32
+        try:
+            return bool(kernel32.TerminateJobObject(self.handle, 1))
+        finally:
+            kernel32.CloseHandle(self.handle)
             self.handle = None
 
-    def terminate_and_close(self) -> None:
-        if os.name != "nt" or not self.handle:
-            return
+
+def _stop_solver(proc: subprocess.Popen[bytes], job_obj: WinJobObject, emit_log: Any) -> None:
+    """Stop only this execution's process tree and wait for the launcher to exit."""
+    terminated = job_obj.terminate_and_close()
+    if proc.poll() is not None:
+        return
+    if os.name == "nt" and not terminated:
+        # A nested Job Object can be refused by the parent process's policy.
+        # Target the still-live launcher, never all processes with a solver name.
         try:
-            kernel32 = ctypes.windll.kernel32
-            kernel32.TerminateJobObject(self.handle, 1)
-            kernel32.CloseHandle(self.handle)
-        except Exception:
+            subprocess.run(
+                [str(Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"),
+                 "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            emit_log(f"[Worker] PID tree termination failed: {exc}", "stderr")
+    elif os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
-        finally:
-            self.handle = None
+    # Keep the lease while the launcher is alive, even if Windows delays the
+    # termination or denies access. The heartbeat and log threads stay active.
+    while proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError as exc:
+            emit_log(f"[Worker] Cannot stop PID {proc.pid} yet: {exc}", "stderr")
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            emit_log(f"[Worker] Still waiting for PID {proc.pid} to exit.", "stderr")
+
+
+class _JobCancelled(Exception):
+    """Stop the current job before publishing results."""
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +449,34 @@ def sweep_stale_scratch(scratch_root: Path) -> None:
             print(f"[Worker Startup Sweep] {msg} (ok={ok})")
 
 
+@contextmanager
+def _worker_instance_lock() -> Iterator[None]:
+    """Guard the machine, not the user, Worker ID, scratch directory or Master URL."""
+    duplicate = "A JobQueue Worker already owns this machine. No scratch directories were touched."
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        ctypes.set_last_error(0)
+        handle = ctypes.c_void_p(kernel.CreateMutexW(None, False, "Global\\" + _INSTANCE_NAME))
+        error = ctypes.get_last_error()
+        if not handle:
+            raise SystemExit(f"Cannot lock the machine (Win32 error {error}); refusing to start.")
+        try:
+            if error == 183:  # ERROR_ALREADY_EXISTS, even when opened by the same user
+                raise SystemExit(duplicate)
+            yield
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        # The Linux abstract namespace has no stale lock file after process exit.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+            try:
+                lock.bind("\0" + _INSTANCE_NAME)
+            except OSError as exc:
+                raise SystemExit(f"Cannot lock the machine: {exc}. {duplicate}") from exc
+            yield
+
+
 # ---------------------------------------------------------------------------
 # HTTP Client Helpers (Stdlib urllib)
 # ---------------------------------------------------------------------------
@@ -416,11 +501,13 @@ class MasterClient:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
 
-    def download_file(self, path: str, dest: Path) -> None:
+    def download_file(self, path: str, dest: Path, cancelled: threading.Event | None = None) -> None:
         url = f"{self.base_url}{path}"
         req = urllib.request.Request(url, method="GET")
         with self.opener.open(req, timeout=120.0) as resp, dest.open("wb") as f:
             while True:
+                if cancelled is not None and cancelled.is_set():
+                    raise _JobCancelled
                 chunk = resp.read(65536)
                 if not chunk:
                     break
@@ -436,20 +523,38 @@ class MasterClient:
             f"Content-Type: {mime}\r\n\r\n"
         ).encode("utf-8")
         tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
-        file_bytes = file_path.read_bytes()
-        body = head + file_bytes + tail
+        def chunks() -> Iterator[bytes]:
+            yield head
+            with file_path.open("rb") as source:
+                while block := source.read(1024 * 1024):
+                    yield block
+            yield tail
+
+        body = chunks()
         req = urllib.request.Request(
             url,
             data=body,
             headers={
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Content-Length": str(len(body)),
+                "Content-Length": str(len(head) + file_path.stat().st_size + len(tail)),
             },
             method="POST",
         )
-        with self.opener.open(req, timeout=180.0) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+        try:
+            with self.opener.open(req, timeout=180.0) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        finally:
+            # A connection may have failed while urllib was still sending a chunk.
+            body.close()
+
+
+def _retryable_transfer(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return 500 <= exc.code < 600
+    if isinstance(exc, OSError):
+        return exc.filename is None  # Do not repeatedly retry local file errors.
+    return isinstance(exc, (http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError))
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +623,40 @@ def discover_solvers(cfg: dict[str, Any]) -> dict[str, Any]:
             "mock_supported": True,
             "cmd_template": scfg.get("cmd_template", ""),
         }
+        if name == "ansys" and exe_path:
+            match = re.search(r"(?:^|[\\/])v(\d{2})(\d)(?:[\\/]|$)", exe_path, re.I)
+            if match:
+                discovered[name]["version"] = f"20{match[1]}.{match[2]}"
+            elif scfg.get("version") and configured_exe and Path(configured_exe).is_file():
+                discovered[name]["version"] = str(scfg["version"])
     return discovered
+
+
+def validate_aedt_args(extra_args: str) -> None:
+    """Keep design/setup selectors, reject switches overriding the scheduled solve."""
+    tokens = shlex.split(extra_args, posix=False)
+    reserved = re.compile(
+        r"^(?:[-/]+(?:machinelist|distributed|auto|local|remote|batchoptions|batchsolve|"
+        r"batchsave|batchextract|runscript(?:andexit)?|grpcsrv|logfile|waitforlicense)"
+        r"|[-/]*(?:numcores|numgpus|numdistributedvariations))(?=[\s:=]|$)", re.I
+    )
+    for token in tokens:
+        option = token.replace('"', "").replace("'", "").strip()
+        if reserved.match(option):
+            raise ValueError(f"AEDT 参数 {option} 与调度器管理的求解参数冲突")
+
+
+def _aedt_ram_percent(request_gb: float, total_gb: float | None) -> int:
+    # AEDT -Auto -MachineList accepts an integer from 1 to 99. Never round up
+    # a small request, or silently cap an impossible one at a different limit.
+    if not total_gb or total_gb <= 0 or not math.isfinite(total_gb):
+        raise ValueError("Cannot determine physical RAM for the AEDT RAM Limit")
+    if not math.isfinite(request_gb) or request_gb <= 0:
+        raise ValueError("Invalid AEDT RAM request")
+    percent = int(Decimal(str(request_gb)) * 100 / Decimal(str(total_gb)))
+    if not 1 <= percent <= 99:
+        raise ValueError(f"AEDT RAM Limit requires 1-99% ({request_gb:g} GB on {total_gb:g} GB)")
+    return percent
 
 
 def _decode_console_line(raw: bytes) -> str:
@@ -530,6 +668,104 @@ def _decode_console_line(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
+_HFSS_PROFILE = re.compile(
+    r"""^Name\s*=\s*['"](?:Initial Meshing|Adaptive Meshing|Adaptive Pass\s+\d+|Frequency Sweep|"""
+    r"""Solution\s*-\s*[^'"]+|Frequency\s*-\s*[\d.eE+-]+\s*[kMGT]?Hz)['"]$"""
+    r"|^ProfileFootnote\(.*(?:Max Mag\. Delta S|Adaptive Passes converged).*\)$"
+    r"|^ProfileItem\(.*(?:Basis Element\s*#\s*\d+|(?:frequency|point|solved|completed)\s*#?\s*\d+\s*(?:of|/)\s*\d+).*\)$"
+    r"|^I\(.*(?:Interpolating|Discrete|Fast)\s+(?:HFSS\s+)?Frequency Sweep.*\)$",
+    re.IGNORECASE,
+)
+_HFSS_CONVERGENCE = re.compile(
+    r"""^(?:(?:MaxPasses|MinPasses|ConvTarget|IsConverged)\s*=\s*['"]?(?:true|false|[\d.eE+-]+)['"]?"""
+    r"|c\([^()]*\bpn\s*=\s*\d+[^()]*\))$",
+    re.IGNORECASE,
+)
+
+
+class _HfssProgress:
+    """Read a project's changing HFSS reports without opening an AEDT session."""
+
+    def __init__(self, work_dir: Path, entry: str, emit_log: Any, cancelled: threading.Event):
+        self.work = work_dir.resolve()
+        self.root = self.work / Path(entry).with_suffix(".aedtresults")
+        self.emit_log = emit_log
+        self.cancelled = cancelled
+        self.stamps: dict[Path, tuple[int, int, int]] = {}
+        self.unread_inputs: dict[Path, tuple[int, int, int]] = {}
+        self.seen: set[tuple[str, str, str]] = set()
+        self.scan(baseline=True)
+
+    def _safe(self, path: Path) -> bool:
+        try:
+            return path.resolve(strict=True).is_relative_to(self.work) and not path.is_symlink()
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _dirs(self, parent: Path) -> Iterator[Path]:
+        if not self._safe(parent):
+            return
+        try:
+            for path in parent.iterdir():
+                if self.cancelled.is_set():
+                    break
+                if path.is_dir() and self._safe(path):
+                    yield path
+        except OSError:
+            return  # Temporary directories can be moved between enumeration and open.
+
+    def scan(self, *, baseline: bool = False, final: bool = False) -> None:
+        for design in self._dirs(self.root):
+            for parent in (design / "temp", design):
+                for folder in self._dirs(parent):
+                    if not re.fullmatch(r"DV\d+_S\d+_V\d+", folder.name, re.IGNORECASE):
+                        continue
+                    stream = f"hfss:{design.name}/{folder.name}"
+                    for kind in ("profile", "convergence"):
+                        path = folder / f"{kind}.txt"
+                        try:
+                            if self._safe(path) and path.is_file():
+                                self._read(path, stream, kind, baseline, final)
+                        except OSError:
+                            continue  # A sharing violation is retried at the next sample.
+
+    def _read(self, path: Path, stream: str, kind: str, baseline: bool, final: bool) -> None:
+        info = path.stat()
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if self.stamps.get(path) == stamp and not final:
+            return
+        if baseline:
+            self.unread_inputs[path] = stamp
+        elif self.unread_inputs.get(path) == stamp:
+            # A file locked during the initial snapshot is still old input.
+            return
+        pattern = _HFSS_PROFILE if kind == "profile" else _HFSS_CONVERGENCE
+        # HFSS rewrites tables, so a byte offset can miss in-place changes.
+        # Deduplicate across rewrites and the move from temp/ to the final directory.
+        with path.open("rb") as f:
+            while raw := f.readline(4097):
+                if self.cancelled.is_set():
+                    return
+                if len(raw) > 4096:
+                    while raw and not raw.endswith(b"\n"):
+                        if self.cancelled.is_set():
+                            return
+                        raw = f.readline(4097)
+                    continue
+                if not (baseline or final or raw.endswith(b"\n")):
+                    break
+                line = _decode_console_line(raw).strip().lstrip("\ufeff")
+                if not pattern.search(line):
+                    continue
+                key = (stream, kind, line)
+                if key not in self.seen:
+                    self.seen.add(key)
+                    if not baseline:
+                        self.emit_log(f"[HFSS {kind}] {line}", stream)
+        self.unread_inputs.pop(path, None)
+        self.stamps[path] = stamp
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -539,6 +775,125 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+class JobResourceMonitor:
+    """Observe this launch only. A failed measurement must never stop a solver."""
+
+    # QueryInformationJobObject: JobObjectBasicAccountingInformation (1)
+    # and JobObjectMemoryUsageInformation (28, current and peak job commit).
+    class _Accounting(ctypes.Structure):
+        _fields_ = [
+            ("user", ctypes.c_int64), ("kernel", ctypes.c_int64),
+            ("period_times", ctypes.c_int64 * 2), ("counts", ctypes.c_uint32 * 4),
+        ]
+
+    class _Memory(ctypes.Structure):
+        _fields_ = [("current", ctypes.c_uint64), ("peak", ctypes.c_uint64)]
+
+    def __init__(self, job: dict[str, Any], emit_log: Any):
+        self.job = job
+        self.emit_log = emit_log
+        self.settings: dict[str, Any] = {}
+        self.previous_cpu: tuple[float, float] | None = None
+        self.peak: int | None = None
+        self.last_report: dict[str, Any] | None = None
+        self.last_emit = self.next_sample = 0.0
+        self.closed = False
+
+    def on_launch(self, proc: subprocess.Popen[bytes], job_obj: WinJobObject,
+                  ram_percent: int | None, total_ram_gb: float | None) -> None:
+        self.pid = proc.pid
+        self.job_obj = job_obj
+        self.settings = {
+            "cores": self.job.get("req_cores") if ram_percent is not None else None,
+            "ram_percent": ram_percent,
+            "total_ram_gb": total_ram_gb,
+        }
+        self.sample()
+
+    def _windows(self) -> tuple[float | None, int | None, int | None]:
+        handle = self.job_obj.handle
+        if not handle:
+            # A null handle would measure the Worker's containing job instead.
+            return None, None, None
+        query = ctypes.windll.kernel32.QueryInformationJobObject
+        cpu, mem = self._Accounting(), self._Memory()
+        has_cpu = query(handle, 1, ctypes.byref(cpu), ctypes.sizeof(cpu), None)
+        has_mem = query(handle, 28, ctypes.byref(mem), ctypes.sizeof(mem), None)
+        return (
+            (cpu.user + cpu.kernel) / 10_000_000 if has_cpu else None,
+            mem.current if has_mem else None,
+            mem.peak if has_mem else None,
+        )
+
+    def _linux(self) -> tuple[float | None, int | None, int | None]:
+        # Popen starts a private session. Include CPU of already reaped children.
+        ticks = pages = 0
+        found = False
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                # The command in parentheses can contain spaces and parentheses.
+                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[-1].split()
+                if int(fields[2]) != self.pid or int(fields[3]) != self.pid:
+                    continue
+                ticks += sum(int(v) for v in fields[11:15])
+                pages += int(fields[21])
+                found = True
+            except (OSError, IndexError, ValueError):
+                continue  # Process disappeared between discovery and read.
+        if not found:
+            return None, None, None
+        return ticks / os.sysconf("SC_CLK_TCK"), pages * os.sysconf("SC_PAGE_SIZE"), None
+
+    def sample(self, *, final: bool = False) -> None:
+        if not self.settings or self.closed:
+            return
+        now = time.monotonic()
+        if not final and now < self.next_sample:
+            return
+        self.next_sample = now + 2.0
+        seconds = current = peak = None
+        kind = None
+        try:
+            if os.name == "nt":
+                kind = "job_commit"
+                seconds, current, peak = self._windows()
+            elif sys.platform.startswith("linux"):
+                kind = "rss"
+                seconds, current, peak = self._linux()
+        except Exception:
+            pass  # Missing OS counters are not equivalent to zero usage.
+
+        cores = None
+        if seconds is not None:
+            if self.previous_cpu is not None:
+                last, used = self.previous_cpu
+                if now - last >= 0.1 and seconds >= used:
+                    cores = round((seconds - used) / (now - last), 2)
+            self.previous_cpu = now, seconds
+        if current is not None:
+            self.peak = max(current, peak or 0, self.peak or 0)
+        report = {
+            **self.settings,
+            "cpu_cores": cores,
+            "memory_gb": round(current / 2**30, 4) if current is not None else None,
+            "peak_memory_gb": round(self.peak / 2**30, 4) if self.peak is not None else None,
+            "memory_kind": kind if self.peak is not None else None,
+        }
+        if not final and report == self.last_report and now - self.last_emit < 30:
+            return
+        try:
+            self.emit_log(json.dumps(report, allow_nan=False), "resources")
+            self.last_report, self.last_emit = report, now
+        except Exception:
+            pass  # Telemetry must not interfere with kill, cleanup or result upload.
+
+    def close(self) -> None:
+        self.sample(final=True)
+        self.closed = True
 
 
 def _run_prototype_mock_solver(
@@ -709,6 +1064,40 @@ def _run_prototype_mock_solver(
 # ---------------------------------------------------------------------------
 
 
+class _JobDeferred(Exception):
+    """Only a pre-start check may return an execution to the queue."""
+
+    def __init__(self, reason: str, free_ram_gb: float | None, scratch_free_gb: float):
+        super().__init__(reason)
+        self.free_ram_gb = free_ram_gb
+        self.scratch_free_gb = scratch_free_gb
+
+
+def _preflight(job: dict[str, Any], scratch: Path, *, staged: bool) -> float:
+    total, free = get_ram_gb()
+    disk = get_disk_free_gb(scratch)
+    physical, logical = get_cpu_counts()
+    cores = min(physical or logical, job.get("worker_core_limit") or logical)
+    required = float(job["req_ram_gb"])
+    reserve = float(job["ram_reserve_gb"])
+    # After extraction, the staged input is already accounted for by disk_free.
+    scratch_required = 1.0 if staged else float(job["scratch_required_gb"])
+    if not total or free is None or not 0 <= free <= total:
+        raise _JobDeferred("无法获取有效的物理内存采样", None, disk)
+    if free + 1e-9 < required + reserve:
+        raise _JobDeferred(f"可用内存 {free:g} GB，申请 {required:g} GB，系统保留 {reserve:g} GB", free, disk)
+    if cores < int(job["req_cores"]):
+        raise _JobDeferred(f"可分配 {cores} 核，申请 {job['req_cores']} 核", free, disk)
+    if disk < scratch_required:
+        raise _JobDeferred(f"临时盘可用 {disk:g} GB，需要 {scratch_required:g} GB", free, disk)
+    if job["solver"] == "ansys" and job.get("solver_mode") != "mock":
+        try:
+            _aedt_ram_percent(required, total)
+        except ValueError as exc:
+            raise _JobDeferred(str(exc), free, disk) from exc
+    return total
+
+
 def execute_job(
     client: MasterClient,
     worker_id: str,
@@ -717,10 +1106,21 @@ def execute_job(
     job: dict[str, Any],
 ) -> None:
     jid = int(job["job_id"])
+    execution_id = job.get("execution_id")
+    suffix = "?" + urllib.parse.urlencode({"execution_id": execution_id}) if execution_id else ""
+
+    def api(action: str) -> str:
+        return f"/api/jobs/{jid}/{action}{suffix}"
+
+    def error_detail(exc: Exception) -> str:
+        message = str(exc)
+        if execution_id:
+            message = message.replace(suffix, "").replace(str(execution_id), "[redacted]")
+        return message
+
     nonce = uuid.uuid4().hex[:8]
     job_root = scratch_root / f"job_{jid}_{nonce}"
     work_dir = job_root / "work"
-    work_dir.mkdir(parents=True, exist_ok=True)
     input_zip = job_root / "input.zip"
     result_zip = job_root / "result.zip"
 
@@ -728,8 +1128,9 @@ def execute_job(
     pending_logs: list[dict[str, Any]] = []
     log_lock = threading.Lock()
     cancelled_flag = threading.Event()
-    job_obj = WinJobObject()
-    proc: subprocess.Popen[bytes] | None = None
+    superseded = threading.Event()
+    deferred: _JobDeferred | None = None
+    staging = True
 
     final_status = "FAILED"
     exit_code: int | None = None
@@ -742,17 +1143,89 @@ def execute_job(
             pending_logs.append({"ts": ts, "stream": stream, "line": line})
 
     def flush_logs() -> None:
+        if superseded.is_set():
+            return
+        # Even an empty batch polls the cancellation flag on existing Masters.
+        # AEDT can be silent for hours while solving a single matrix.
         with log_lock:
-            if not pending_logs:
-                return
             batch = list(pending_logs)
             pending_logs.clear()
         try:
-            res = client.json_request("POST", f"/api/jobs/{jid}/logs", {"lines": batch})
+            res = client.json_request("POST", api("logs"), {"lines": batch})
             if res.get("cancel_requested"):
                 cancelled_flag.set()
-        except Exception:
-            pass
+        except Exception as exc:
+            if execution_id and isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+                superseded.set()
+                cancelled_flag.set()
+                return
+            # A report line may only occur once. Retry recent telemetry on
+            # reconnect, keeping memory bounded during a prolonged outage.
+            with log_lock:
+                pending_logs[:0] = batch
+                del pending_logs[:-5000]
+
+    def check_cancelled() -> None:
+        if cancelled_flag.is_set():
+            raise _JobCancelled
+
+    def acknowledge_start() -> None:
+        check_cancelled()
+        started = client.json_request("POST", api("started"), {"worker_id": worker_id})
+        if started["job"].get("cancel_requested"):
+            cancelled_flag.set()
+        check_cancelled()
+
+    def publish_result() -> None:
+        # An interrupted POST may already have published the archive. Check
+        # this exact execution before retrying, keeping both ZIP and lease.
+        delay = 1.0
+        while True:
+            check_cancelled()
+            try:
+                client.upload_file(api("result"), "archive", result_zip)
+                return
+            except Exception as exc:
+                conflict = isinstance(exc, urllib.error.HTTPError) and exc.code == 409
+                if not execution_id:
+                    if conflict:
+                        flush_logs()
+                        check_cancelled()
+                    raise
+                if not conflict and not _retryable_transfer(exc):
+                    raise
+                emit_log("[Worker] Result delivery unconfirmed. Checking the current execution.", "stderr")
+                publication_deadline = None
+                while True:
+                    check_cancelled()
+                    try:
+                        state = client.json_request("POST", api("logs"), {"lines": []})
+                    except Exception as poll_error:
+                        if not _retryable_transfer(poll_error):
+                            raise
+                    else:
+                        if state.get("cancel_requested"):
+                            cancelled_flag.set()
+                            raise _JobCancelled
+                        if state.get("result_published"):
+                            emit_log("[Worker] Master confirmed the result archive. No second upload needed.")
+                            return
+                        if state.get("status") == "RUNNING":
+                            if conflict:
+                                raise
+                            emit_log(f"[Worker] Retrying result upload in {delay:g}s.")
+                            cancelled_flag.wait(delay)
+                            delay = min(30.0, delay * 2)
+                            break
+                        if state.get("status") != "STAGE_OUT":
+                            raise RuntimeError("Unexpected state while confirming result delivery")
+                        if publication_deadline is None:
+                            publication_deadline = time.monotonic() + _PUBLICATION_WAIT_SEC
+                            emit_log("[Worker] Master is writing the result archive. Waiting up to 10 minutes.")
+                        if time.monotonic() >= publication_deadline:
+                            raise TimeoutError("Master did not confirm result publication within 10 minutes")
+                    cancelled_flag.wait(delay)
+                    delay = min(30.0, delay * 2)
 
     stop_flusher = threading.Event()
 
@@ -766,12 +1239,18 @@ def execute_job(
 
     try:
         emit_log(f"[Worker {socket.gethostname()}] Preparing isolated scratch: {work_dir}")
-        client.json_request("POST", f"/api/jobs/{jid}/started", {"worker_id": worker_id})
+        if execution_id:
+            _preflight(job, scratch_root, staged=False)
+        else:
+            acknowledge_start()  # Original protocol has no pre-start release.
 
         # 1. Stage-in input.zip
-        client.download_file(f"/api/jobs/{jid}/input.zip", input_zip)
+        check_cancelled()
+        work_dir.mkdir(parents=True, exist_ok=True)
+        client.download_file(api("input.zip"), input_zip, cancelled_flag)
         with zipfile.ZipFile(input_zip, "r") as zf:
             for info in zf.infolist():
+                check_cancelled()
                 if info.is_dir():
                     continue
                 rel = info.filename.replace("\\", "/").lstrip("/")
@@ -784,6 +1263,7 @@ def execute_job(
                 with zf.open(info, "r") as src, out_file.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
         input_zip.unlink(missing_ok=True)
+        staging = False
 
         # 2. Decide REAL vs PROTOTYPE MOCK
         solver = job["solver"]
@@ -794,7 +1274,7 @@ def execute_job(
         use_real = False
         if solver == "custom":
             use_real = True
-        elif solver_mode == "real":
+        elif solver_mode == "real" or (solver_mode != "mock" and (solver == "ansys" or job.get("solver_version"))):
             if not has_real_exe:
                 raise RuntimeError(
                     f"Solver '{solver}' requested in strict REAL mode, but executable was not found on {socket.gethostname()}."
@@ -803,15 +1283,27 @@ def execute_job(
         elif solver_mode == "auto" and has_real_exe:
             use_real = True
 
-        # 3. Execute solver
+        # 3. Snapshot existing reports before the final resource check.
+        progress = None
+        if use_real and solver == "ansys":
+            validate_aedt_args(job.get("extra_args") or "")
+            progress = _HfssProgress(work_dir, job["entry_file"], emit_log, cancelled_flag)
+        flush_logs()
+        check_cancelled()
+        total_gb = _preflight(job, scratch_root, staged=True) if execution_id else None
+        ram_percent = None
         timeout_sec = int(job.get("timeout_sec", 3600))
-        deadline = time.time() + timeout_sec
 
         if use_real:
             entry_file = job["entry_file"]
             entry_stem = Path(entry_file).stem
             extra_args = (job.get("extra_args") or "").strip()
             cores = int(job.get("req_cores", 2))
+            batch_log = work_dir / "_aedt_batch.log"
+            if batch_log.exists():
+                # Do not attribute accepted settings in an input project's
+                # previous run to the execution being launched now.
+                batch_log = work_dir / f"_aedt_batch_{nonce}.log"
 
             if solver == "custom":
                 cmd_str = f"{entry_file} {extra_args}".strip()
@@ -828,12 +1320,12 @@ def execute_job(
                     "-WaitForLicense",
                     "-AutoExtract",
                     "-LogFile",
-                    "_aedt_batch.log",
+                    batch_log.name,
                 ])
-                if cores >= 2:
-                    cmd_list.extend(["-Auto", "-Machinelist", f"list=localhost:-1:{cores}:90%:0"])
-                else:
-                    cmd_list.append("-Local")
+                if not execution_id:
+                    total_gb, _ = get_ram_gb()
+                ram_percent = _aedt_ram_percent(float(job.get("req_ram_gb", 4)), total_gb)
+                cmd_list.extend(["-Auto", "-Machinelist", f"list=localhost:-1:{cores}:{ram_percent}%:0"])
                 if extra_args:
                     extra_tokens = shlex.split(extra_args, posix=False)
                     if extra_tokens[0].startswith("-"):
@@ -865,7 +1357,6 @@ def execute_job(
                     for t in raw_tokens
                 ]
 
-            emit_log(f"[Worker {socket.gethostname()}] Executing REAL solver command: {cmd_str}")
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(work_dir),
                 "stdout": subprocess.PIPE,
@@ -874,7 +1365,8 @@ def execute_job(
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-            batch_log = work_dir / "_aedt_batch.log"
+            else:
+                popen_kwargs["start_new_session"] = True
             stop_tailer = threading.Event()
             tail_state = {"offset": 0, "buf": b""}
 
@@ -902,42 +1394,64 @@ def execute_job(
                         emit_log(f"[AEDT] {txt}")
 
             def tailer_worker() -> None:
+                next_report = 0.0
                 while not stop_tailer.is_set():
                     drain_batch_log()
+                    if progress and time.monotonic() >= next_report:
+                        progress.scan()
+                        next_report = time.monotonic() + 1.5
                     stop_tailer.wait(0.5)
+                if progress:
+                    progress.scan(final=True)
 
-            tailer_thread: threading.Thread | None = None
-            if solver == "ansys":
-                tailer_thread = threading.Thread(target=tailer_worker, daemon=True)
-                tailer_thread.start()
-
+            if execution_id:
+                acknowledge_start()
+            check_cancelled()
+            emit_log(f"[Worker {socket.gethostname()}] Executing REAL solver command: {cmd_str}")
+            deadline = time.monotonic() + timeout_sec
+            monitor = JobResourceMonitor(job, emit_log)
             proc = subprocess.Popen(args_or_cmd, **popen_kwargs)
-            job_obj.attach(proc.pid)
+            job_obj = WinJobObject()
+            tailer_thread: threading.Thread | None = None
 
-            try:
+            def read_console() -> None:
+                # The reader alone owns the pipe. No blocking read or close in
+                # the thread responsible for cancellation and timeouts.
                 assert proc.stdout is not None
-                while True:
-                    if cancelled_flag.is_set():
-                        emit_log("[Worker] Cancel signal received -> terminating solver process tree...", "stderr")
-                        job_obj.terminate_and_close()
-                        proc.kill()
-                        exit_code = 130
-                        break
-                    if time.time() > deadline:
-                        emit_log(f"[Worker] Job exceeded timeout ({timeout_sec}s) -> killing solver...", "stderr")
-                        job_obj.terminate_and_close()
-                        proc.kill()
+                with proc.stdout as stdout:
+                    for line in stdout:
+                        emit_log(_decode_console_line(line))
+
+            reader = threading.Thread(target=read_console, daemon=True)
+            try:
+                if os.name == "nt" and not job_obj.attach(proc.pid):
+                    emit_log("[Worker] Job Object unavailable; using PID tree fallback on stop.", "stderr")
+                monitor.on_launch(proc, job_obj, ram_percent, total_gb)
+                reader.start()
+                if solver == "ansys":
+                    tailer_thread = threading.Thread(target=tailer_worker, daemon=True)
+                    tailer_thread.start()
+                while proc.poll() is None:
+                    check_cancelled()
+                    monitor.sample()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        emit_log(f"[Worker] Timeout, stopping solver tree (PID {proc.pid})", "stderr")
                         error_message = f"Timed out after {timeout_sec}s"
                         exit_code = 124
                         break
-                    line_bytes = proc.stdout.readline()
-                    if line_bytes:
-                        emit_log(_decode_console_line(line_bytes))
-                    elif proc.poll() is not None:
-                        break
+                    cancelled_flag.wait(min(0.2, remaining))
                 if exit_code is None:
-                    exit_code = proc.wait()
+                    exit_code = proc.returncode
             finally:
+                if cancelled_flag.is_set():
+                    emit_log(f"[Worker] Cancel received, stopping solver tree (PID {proc.pid})", "stderr")
+                try:
+                    monitor.close()
+                finally:
+                    _stop_solver(proc, job_obj, emit_log)
+                if reader.ident is not None:
+                    reader.join(timeout=2.0)
                 if tailer_thread is not None:
                     stop_tailer.set()
                     tailer_thread.join(timeout=2.0)
@@ -947,17 +1461,19 @@ def execute_job(
                         if rem:
                             emit_log(f"[AEDT] {rem}")
         else:
+            if execution_id:
+                acknowledge_start()
+            deadline = time.monotonic() + timeout_sec
             exit_code = _run_prototype_mock_solver(
                 job=job,
                 work_dir=work_dir,
                 emit_log=emit_log,
-                check_cancelled=lambda: cancelled_flag.is_set() or (time.time() > deadline),
+                check_cancelled=lambda: cancelled_flag.is_set() or (time.monotonic() > deadline),
             )
 
-        if cancelled_flag.is_set():
-            final_status = "CANCELLED"
-            error_message = "Cancelled by operator"
-        elif exit_code == 0:
+        flush_logs()
+        check_cancelled()
+        if exit_code == 0:
             final_status = "SUCCEEDED"
         else:
             final_status = "FAILED"
@@ -965,84 +1481,101 @@ def execute_job(
                 error_message = f"Solver exited with code {exit_code}"
 
         # 4. Stage-out results back to Master (even on failure, return logs/partial outputs unless cancelled)
+        # Save run summary & solver console log inside returned archive
+        (work_dir / "_jobqueue_solver.log").write_text("\n".join(log_lines_all) + "\n", encoding="utf-8")
+        summary = {
+            "job_id": jid,
+            "solver": solver,
+            "execution_engine": "REAL" if use_real else "PROTOTYPE_MOCK",
+            "compute_host": socket.gethostname(),
+            "exit_code": exit_code,
+            "status": final_status,
+            "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        (work_dir / "_jobqueue_run_summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+        input_manifest: dict[str, Any] = job.get("input_manifest", {})
+        return_mode = job.get("return_mode", "outputs_only")
+        packed_count = 0
+        with zipfile.ZipFile(result_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, dirnames, filenames in os.walk(work_dir):
+                dirnames.sort()
+                for fname in sorted(filenames):
+                    check_cancelled()
+                    fpath = Path(dirpath) / fname
+                    rel_posix = fpath.relative_to(work_dir).as_posix()
+                    if return_mode == "outputs_only" and rel_posix in input_manifest:
+                        orig = input_manifest[rel_posix]
+                        if fpath.stat().st_size == orig.get("size") and _sha256_file(fpath) == orig.get("sha256"):
+                            continue
+                    zf.write(fpath, arcname=rel_posix)
+                    packed_count += 1
+
+        emit_log(f"[Worker {socket.gethostname()}] Streaming {packed_count} output file(s) back to Master...")
         flush_logs()
-        if final_status != "CANCELLED":
-            # Save run summary & solver console log inside returned archive
-            (work_dir / "_jobqueue_solver.log").write_text("\n".join(log_lines_all) + "\n", encoding="utf-8")
-            summary = {
-                "job_id": jid,
-                "solver": solver,
-                "execution_engine": "REAL" if use_real else "PROTOTYPE_MOCK",
-                "compute_host": socket.gethostname(),
-                "exit_code": exit_code,
-                "status": final_status,
-                "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            (work_dir / "_jobqueue_run_summary.json").write_text(
-                json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+        check_cancelled()
+        publish_result()
 
-            input_manifest: dict[str, Any] = job.get("input_manifest", {})
-            return_mode = job.get("return_mode", "outputs_only")
-            packed_count = 0
-            with zipfile.ZipFile(result_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for dirpath, dirnames, filenames in os.walk(work_dir):
-                    dirnames.sort()
-                    for fname in sorted(filenames):
-                        fpath = Path(dirpath) / fname
-                        rel_posix = fpath.relative_to(work_dir).as_posix()
-                        if return_mode == "outputs_only" and rel_posix in input_manifest:
-                            orig = input_manifest[rel_posix]
-                            if fpath.stat().st_size == orig.get("size") and _sha256_file(fpath) == orig.get("sha256"):
-                                continue
-                        zf.write(fpath, arcname=rel_posix)
-                        packed_count += 1
-
-            emit_log(f"[Worker {socket.gethostname()}] Streaming {packed_count} output file(s) back to Master...")
-            flush_logs()
-            client.upload_file(f"/api/jobs/{jid}/result", "archive", result_zip)
-
+    except _JobCancelled:
+        final_status = "CANCELLED"
+        exit_code = 130
+        error_message = "Cancelled by operator"
+        emit_log("[Worker] Cancelled; skipping result upload.", "stderr")
     except Exception as exc:
-        final_status = "CANCELLED" if cancelled_flag.is_set() else "FAILED"
-        error_message = str(exc)
-        emit_log(f"[Worker ERROR] {exc}", "stderr")
+        if execution_id and isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+            superseded.set()
+        if isinstance(exc, _JobDeferred):
+            deferred = exc
+        elif execution_id and staging and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            deferred = _JobDeferred("临时盘在下载或解压过程中耗尽", get_ram_gb()[1], get_disk_free_gb(scratch_root))
+        if deferred is not None:
+            final_status = "DEFERRED"
+            emit_log(f"[Worker] Preflight deferred: {deferred}")
+        else:
+            final_status = "CANCELLED" if cancelled_flag.is_set() else "FAILED"
+            error_message = error_detail(exc)
+            emit_log(f"[Worker ERROR] {exc}", "stderr")
     finally:
         stop_flusher.set()
         flusher_thread.join(timeout=2.0)
         flush_logs()
 
-        # Ensure all subprocess handles are closed before scratch deletion
-        job_obj.terminate_and_close()
-        if proc is not None:
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
-            except Exception:
-                pass
-
         # STRICT ZERO-RESIDUE CLEANUP ON COMPUTE NODE
         cleanup_verified, cleanup_detail = robust_rmtree(job_root)
         print(f"[Job {jid}] {final_status} | Zero-Residue Cleanup: {cleanup_detail}")
 
-        try:
-            client.json_request(
-                "POST",
-                f"/api/jobs/{jid}/complete",
-                {
-                    "worker_id": worker_id,
-                    "status": final_status,
-                    "exit_code": exit_code,
-                    "error_message": error_message,
-                    "cleanup_verified": cleanup_verified,
-                    "cleanup_detail": cleanup_detail,
-                    "scratch_path_cleaned": str(job_root),
-                },
-            )
-        except Exception as exc:
-            print(f"[Job {jid}] Failed to report completion to Master: {exc}")
+        if deferred is not None:
+            action = "release"
+            payload = {
+                "worker_id": worker_id,
+                "reason": str(deferred),
+                "free_ram_gb": deferred.free_ram_gb,
+                "scratch_free_gb": deferred.scratch_free_gb,
+            }
+        else:
+            action = "complete"
+            payload = {
+                "worker_id": worker_id,
+                "status": final_status,
+                "exit_code": exit_code,
+                "error_message": error_message,
+                "cleanup_verified": cleanup_verified,
+                "cleanup_detail": cleanup_detail,
+                "scratch_path_cleaned": str(job_root),
+            }
+        while not superseded.is_set():
+            try:
+                client.json_request("POST", api(action), payload)
+                break
+            except Exception as exc:
+                print(f"[Job {jid}] Failed to report {action} to Master: {error_detail(exc)}")
+                if not execution_id or (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500):
+                    break
+                # The execution ID fences late acknowledgements. Never lease
+                # another job while the current one is still awaiting its ack.
+                time.sleep(2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1072,6 +1605,11 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Exit after completing at most one leased job")
     args = parser.parse_args()
 
+    with _worker_instance_lock():
+        _run_worker(args)
+
+
+def _run_worker(args: argparse.Namespace) -> None:
     cfg = load_config(Path(args.config))
     server_url = (args.server or os.environ.get("JOBQUEUE_SERVER") or cfg.get("server_url") or "http://127.0.0.1:8000").strip()
     poll_interval = args.poll_interval or float(cfg.get("poll_interval_sec", 1.5))
@@ -1127,6 +1665,7 @@ def main() -> None:
             "/api/workers/register",
             {
                 "worker_id": worker_id,
+                "protocol": 2,
                 "hostname": hostname,
                 "os_info": f"{platform.system()} {platform.release()}",
                 "cpu_cores": cpu_cores,
@@ -1173,9 +1712,13 @@ def main() -> None:
     hb_thread.start()
 
     try:
+        if args.once:
+            # A rate needs a second CPU sample before the single lease attempt.
+            time.sleep(0.15)
+            client.json_request("POST", f"/api/workers/{worker_id}/heartbeat", collect_metrics())
         while True:
             try:
-                lease_res = client.json_request("POST", f"/api/workers/{worker_id}/lease", {})
+                lease_res = client.json_request("POST", f"/api/workers/{worker_id}/lease", {"protocol": 2})
                 job = lease_res.get("job")
             except urllib.error.HTTPError as he:
                 if he.code == 404:
@@ -1189,6 +1732,7 @@ def main() -> None:
 
             if job:
                 print(f"[JobQueue Worker] Leased Job #{job['job_id']} ({job['solver']} / {job['entry_file']})")
+                job["worker_core_limit"] = min(cpu_cores, job.get("worker_core_limit") or cpu_cores)
                 execute_job(client, worker_id, scratch_root, solvers, job)
                 if args.once:
                     break

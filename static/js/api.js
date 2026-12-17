@@ -99,6 +99,12 @@ const JQApi = (() => {
     getJobDetail: (jobId) => req(`/api/jobs/${jobId}`),
     getJobLogs: (jobId, afterId = 0) => req(`/api/jobs/${jobId}/logs?after_id=${afterId}`),
     cancelJob: (jobId) => req(`/api/jobs/${jobId}/cancel`, { method: "POST" }),
+    resolveJob: (jobId, action, reconcileAt) =>
+      req(`/api/jobs/${jobId}/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, reconcile_at: reconcileAt, confirmed_stopped: true }),
+      }),
     previewResultFile: (jobId, filePath) =>
       req(`/api/jobs/${jobId}/files/${encodeURI(filePath).replace(/#/g, "%23")}`),
     browseFs: (path = "") => req(`/api/fs/browse?path=${encodeURIComponent(path)}`),

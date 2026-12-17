@@ -73,6 +73,7 @@ def test_linux_telemetry_and_unavailable_memory(monkeypatch):
 
 @pytest.mark.parametrize("physical,override,expected", [(8, 0, 8), (8, 4, 4), (None, 0, 16)])
 def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physical, override, expected):
+    monkeypatch.setattr(worker, "_INSTANCE_NAME", "JobQueue.test." + tmp_path.name)
     registration = {}
     heartbeats = []
     running, updated = threading.Event(), threading.Event()
@@ -104,9 +105,10 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     worker.main()
 
     assert registration["cpu_cores"] == expected
+    assert registration["protocol"] == 2
     assert registration["physical_cores"] == physical and registration["logical_cores"] == 16
     assert registration["cpu_usage_percent"] is None
-    assert registration["free_ram_gb"] == 10 and "v2.2" in registration["tags"]
+    assert registration["free_ram_gb"] == 10 and f"v{worker.WORKER_VERSION}" in registration["tags"]
     for sample in heartbeats:
         assert sample["cpu_usage_percent"] == 75.0
         assert sample["total_ram_gb"] == 32 and sample["free_ram_gb"] == 6

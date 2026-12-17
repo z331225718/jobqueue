@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import select
+import shlex
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
@@ -92,11 +95,13 @@ def cluster_env():
     assert login_res.status_code == 200, login_res.text
     admin_token = login_res.json()["user"]["api_token"]
 
-    # Spawn real worker.py subprocess
+    # Exercise the real daemon with an isolated lock name so a test invocation
+    # never competes with a production Worker already running on this machine.
     worker_proc = subprocess.Popen(
         [
             sys.executable,
-            str(ROOT_DIR / "worker" / "worker.py"),
+            "-c",
+            f"from worker import worker; worker._INSTANCE_NAME += '.{tmp_root.name}'; worker.main()",
             "--server",
             base_url,
             "--scratch",
@@ -108,6 +113,7 @@ def cluster_env():
             "--poll-interval",
             "0.4",
         ],
+        cwd=ROOT_DIR,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -357,3 +363,66 @@ def test_bkill_cancellation_releases_resources_and_zero_residue(cluster_env):
     workers = client.get("/api/workers").json()["workers"]
     assert workers[0]["allocated_cores"] == 0
     assert list(worker_scratch.iterdir()) == []
+
+
+def test_bkill_stops_silent_real_solver_and_child(cluster_env, tmp_path):
+    """Cancellation must not depend on stdout newlines or fresh solver logs."""
+    client: httpx.Client = cluster_env["client"]
+    # Each process holds its own connection until killed. Closing the test end
+    # also lets the scripts exit safely on assertion failure, without PID reuse.
+    with socket.create_server(("127.0.0.1", 0)) as listener, ExitStack() as sockets:
+        listener.settimeout(10)
+        (tmp_path / "silent.py").write_text(
+            f"""import socket, subprocess, sys
+from pathlib import Path
+
+with socket.create_connection(("127.0.0.1", {listener.getsockname()[1]}), timeout=30) as conn:
+    parent = len(sys.argv) == 1
+    if parent:
+        Path("partial.out").write_text("incomplete")
+        print("solver started", end="", flush=True)
+        child = subprocess.Popen([sys.executable, __file__, "child"])
+    conn.sendall(b"P" if parent else b"C")
+    conn.recv(1)
+""",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            (tmp_path / "run.cmd").write_text(f'@"{sys.executable}" silent.py\n')
+            entry = "run.cmd"
+        else:
+            (tmp_path / "run.sh").write_text(f"exec {shlex.quote(sys.executable)} silent.py\n")
+            entry = "sh run.sh"
+
+        submit = client.post("/api/jobs/submit_path", json={
+            "operator_dir": str(tmp_path), "entry_file": entry,
+            "solver": "custom", "solver_mode": "real", "req_cores": 2, "req_ram_gb": 1,
+        })
+        assert submit.is_success, submit.text
+        jid = submit.json()["job"]["job_id"]
+        live = {}
+        for _ in range(2):
+            conn = sockets.enter_context(listener.accept()[0])
+            conn.settimeout(2)
+            live[conn.recv(1)] = conn
+        assert set(live) == {b"P", b"C"}
+        # Both processes must stay alive while the worker flushes startup logs.
+        assert not select.select(list(live.values()), [], [], 1.6)[0]
+        assert client.get(f"/api/jobs/{jid}").json()["job"]["status"] == "RUNNING"
+        assert client.post(f"/api/jobs/{jid}/cancel").is_success
+        job = _wait_for_job(client, jid, timeout_s=8)
+        assert job["status"] == "CANCELLED"
+        assert job["exit_code"] == 130
+        for conn in live.values():
+            try:
+                assert conn.recv(1) == b""
+            except (ConnectionResetError, ConnectionAbortedError):
+                pass  # Windows can reset the socket when terminating the process.
+
+    assert job["cleanup_verified"] is True
+    assert not list(cluster_env["worker_scratch"].iterdir())
+    assert not job["result_zip_path"] and not job["returned_files"]
+    assert not (tmp_path / "partial.out").exists()
+    worker = client.get("/api/workers").json()["workers"][0]
+    assert worker["allocated_cores"] == 0
+    assert worker["allocated_ram_gb"] == 0

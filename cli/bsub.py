@@ -243,6 +243,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "req_cores": str(args.cores),
             "req_ram_gb": str(args.mem),
             "target_host": args.host,
+            "preferred_host": args.preferred_host,
+            "solver_version": args.solver_version,
             "return_mode": args.return_mode,
         }
         res = upload_multipart(f"{server}/api/jobs/submit_upload", fields, "archive", tmp_zip, token=token)
@@ -272,6 +274,10 @@ def cmd_submit(args: argparse.Namespace) -> int:
         st = detail["status"]
         if st != last_status:
             print(f"[{jid}] Status -> {st}" + (f" (host={detail['assigned_worker_host']})" if detail.get("assigned_worker_host") else ""))
+            if detail.get("queue_reason"):
+                print(f"[{jid}] {detail['queue_reason']}")
+            if st == "RECONCILING":
+                print(f"[{jid}] 节点失联，等待原执行恢复或管理员核实，仍保留资源。")
             last_status = st
 
         if st in ("SUCCEEDED", "FAILED", "CANCELLED"):
@@ -309,6 +315,8 @@ def cmd_jobs(args: argparse.Namespace) -> int:
             f"{j['job_id']:<7} {uhost:<22} {j['status']:<11} {j['queue']:<7} "
             f"{j['solver'].upper():<8} {j['req_cores']:<5} {ehost:<18} {cleanup:<8} {j['job_name']}"
         )
+        if j.get("queue_reason"):
+            print(f"        {j['queue_reason']}")
     return 0
 
 
@@ -388,7 +396,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("-q", "--queue", default="normal", choices=["high", "normal", "batch"])
     p_sub.add_argument("-n", "--cores", type=int, default=2, help="Requested CPU cores")
     p_sub.add_argument("-M", "--mem", type=float, default=4.0, help="Requested RAM in GB")
-    p_sub.add_argument("-m", "--host", default="", help="Pin execution to specific LAN compute host")
+    hosts = p_sub.add_mutually_exclusive_group()
+    hosts.add_argument("-m", "--host", default="", help="Pin execution to specific LAN compute host")
+    hosts.add_argument("--preferred-host", default="", help="Prefer this host but allow fallback")
+    p_sub.add_argument("--solver-version", default="", help="Required AEDT version, e.g. 2026.1")
     p_sub.add_argument("-J", "--name", default="", help="Job name")
     p_sub.add_argument("-a", "--args", default="", help="Extra solver arguments")
     p_sub.add_argument("--mode", default="auto", choices=["auto", "real", "mock"], help="Solver engine mode")

@@ -33,6 +33,7 @@ def register(client, name, cores=8, cpu=25, total=32, free=16, limit=None):
         "worker_id": name, "hostname": name, "cpu_cores": limit or cores,
         "physical_cores": cores, "logical_cores": cores * 2,
         "cpu_usage_percent": cpu, "total_ram_gb": total, "free_ram_gb": free,
+        "scratch_free_gb": 32,
     })
     assert response.is_success, response.text
 
@@ -42,14 +43,17 @@ def snapshot(client):
     return data["overview"], {w["worker_id"]: w for w in data["workers"]}
 
 
-def test_usage_is_weighted_and_independent_of_reservations(client):
+def test_usage_is_weighted_and_independent_of_reservations(client, tmp_path):
     register(client, "a")
     register(client, "b", cores=4, cpu=85, total=64, free=56)
-    db.create_job(
+    job = db.create_job(
         job_name="test", submit_user="admin", operator_host="", operator_dir="", submit_mode="upload",
         queue="normal", solver="custom", solver_mode="mock", entry_file="run.bat", extra_args="",
         req_cores=5, req_ram_gb=2, target_host="a", return_mode="outputs_only", timeout_sec=60,
     )
+    package = tmp_path / "input.zip"
+    package.write_bytes(b"test")
+    db.set_job_input_package(job["job_id"], str(package), {"run.bat": {"size": 4}})
     assert db.lease_job_for_worker("a")
     overview, workers = snapshot(client)
     assert overview["cores_total"] == 12

@@ -259,7 +259,7 @@
               </div>
               <div class="kpi-number" id="kpiCpuUsage">—</div>
               <div class="progress-bar"><div class="progress-fill blue" id="kpiCoresBar" style="width:0%"></div></div>
-              <div class="kpi-foot" id="kpiCoreCapacity" title="按在线节点的空闲物理核数向下取整，且不超过调度未预留的核数。">等待节点上报</div>
+              <div class="kpi-foot" id="kpiCoreCapacity" title="按节点空闲比例折算物理核数并向下取整，以未预留核数为上限。整机独占期间，剩余空闲核也不能分给新作业。">等待节点上报</div>
             </div>
 
             <div class="kpi-card">
@@ -323,6 +323,7 @@
                   <button type="button" class="seg-btn" data-status="MINE">我的</button>
                   <button type="button" class="seg-btn" data-status="QUEUED">排队</button>
                   <button type="button" class="seg-btn" data-status="RUNNING">运行</button>
+                  <button type="button" class="seg-btn" data-status="RECONCILING">待核实</button>
                   <button type="button" class="seg-btn" data-status="SUCCEEDED">完成</button>
                   <button type="button" class="seg-btn" data-status="FAILED">异常</button>
                 </div>
@@ -570,27 +571,34 @@ bkill 1005</pre>
             </select>
           </div>
           <div class="field"><label>CPU 核数 (-n)</label><input type="number" id="subCores" min="1" max="256" value="2" /></div>
-          <div class="field"><label>内存 GB (-M)</label><input type="number" id="subRam" min="0.5" step="0.5" value="4" /></div>
+          <div class="field"><label for="subRam">预计峰值内存 GB (-M)</label><input type="number" id="subRam" min="0.5" step="0.5" value="4" /></div>
         </div>
 
-        <div class="field-grid-3" style="margin-top:10px;">
+        <div class="dispatch-fields" id="dispatchFields">
           <div class="field">
-            <label>指定算力节点 (-m, 可选)</label>
-            <select id="subTargetHost"><option value="">自动负载均衡 (Auto Schedule)</option></select>
+            <label for="subTargetHost">执行节点</label>
+            <select id="subTargetHost"><option value="">自动调度</option></select>
+            <label class="host-fallback hidden" id="hostFallback"><input type="checkbox" id="subPreferHost" />资源不足时允许改派</label>
           </div>
           <div class="field">
-            <label>求解引擎模式</label>
+            <label for="subSolverMode">求解引擎</label>
             <select id="subSolverMode">
-              <option value="auto" selected>Auto (有真软件跑真软件，否则跑模拟)</option>
-              <option value="mock">Mock (强制运行原型模拟引擎)</option>
-              <option value="real">Real (严格要求真实商业求解器)</option>
+              <option value="auto" selected>自动 · 真实优先，可用模拟</option>
+              <option value="real">仅真实求解器</option>
+              <option value="mock">模拟测试</option>
             </select>
+          </div>
+          <div class="field hidden" id="solverVersionField">
+            <label for="subSolverVersion">AEDT 版本（可选）</label>
+            <input id="subSolverVersion" type="text" maxlength="32" list="solverVersions" placeholder="不限版本，如 2026.1" />
+            <datalist id="solverVersions"></datalist>
           </div>
           <div class="field">
             <label>附加命令行参数 (-a)</label>
             <input type="text" id="subExtraArgs" placeholder="可选，留空默认求解工程内全部启用 Setup" />
           </div>
         </div>
+        <div id="dispatchHint" class="muted-sm" aria-live="polite"></div>
 
         <div class="cli-preview">
           <div class="cli-preview-top">
@@ -702,6 +710,45 @@ bkill 1005</pre>
           <div class="step-pill" data-step="cleaned">5. 计算节点零残留</div>
         </div>
 
+        <section class="dispatch-notice hidden" id="dispatchNotice" aria-live="polite">
+          <span id="dispatchReason"></span>
+          <div class="resolve-actions hidden" id="resolveActions">
+            <button type="button" class="btn btn-xs btn-secondary hidden" id="resolveRetryBtn">核实后重新排队</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="resolveEndBtn">核实后结束</button>
+          </div>
+        </section>
+
+        <section class="solve-panel hidden" id="solvePanel" aria-label="HFSS 求解进度">
+          <div class="solve-header">
+            <div class="solve-title"><span class="tag-code">HFSS</span><strong id="solveStage"></strong></div>
+            <select id="solveScope" class="hidden" aria-label="选择设计和求解记录"></select>
+            <span id="solveSource"></span>
+          </div>
+          <div id="solveMetrics" class="solve-grid"></div>
+          <div id="solveNote" class="solve-note"></div>
+        </section>
+
+        <details class="resource-panel hidden" id="resourcePanel">
+          <summary>资源核对<span id="resourceSummary"></span></summary>
+          <div class="resource-grid" id="resourceGrid"></div>
+          <div class="resource-note" id="resourceNote"></div>
+        </details>
+
+        <div class="console-card">
+          <div class="sub-hdr">
+            <div class="log-filters" id="logFilters">
+              <button type="button" data-filter="all" aria-pressed="true">全部日志</button>
+              <button type="button" data-filter="progress" aria-pressed="false">求解进度</button>
+              <button type="button" data-filter="issues" aria-pressed="false">警告与错误 <span id="issueCount">0</span></button>
+            </div>
+            <div class="log-controls">
+              <button type="button" class="chip-copy-btn dark" id="copyLogsBtn">复制日志</button>
+              <label class="chk-lbl"><input type="checkbox" id="autoScrollChk" checked /> 自动滚动</label>
+            </div>
+          </div>
+          <pre class="console-pre" id="drawerTerminal">正在加载日志...</pre>
+        </div>
+
         <div class="audit-row">
           <div class="audit-card">
             <div class="audit-lbl">操作机来源与结果归宿</div>
@@ -715,30 +762,16 @@ bkill 1005</pre>
           </div>
         </div>
 
-        <div class="drawer-split">
-          <div class="console-card">
-            <div class="sub-hdr">
-              <span>BPEEK 实时求解终端</span>
-              <div style="display:flex;gap:10px;align-items:center;">
-                <button type="button" class="chip-copy-btn dark" id="copyLogsBtn">复制日志</button>
-                <label class="chk-lbl"><input type="checkbox" id="autoScrollChk" checked /> 自动滚动</label>
-              </div>
-            </div>
-            <pre class="console-pre" id="drawerTerminal">正在加载日志...</pre>
-          </div>
-
-          <div class="files-card">
-            <div class="sub-hdr">
-              <span>回传仿真结果 (<span id="drawerFileCount">0</span>)</span>
-              <span class="muted-sm">点击预览</span>
-            </div>
+        <details class="files-card" id="drawerFiles">
+          <summary>结果文件与预览（<span id="drawerFileCount">0</span>）</summary>
+          <div class="drawer-split">
             <div class="files-list" id="drawerFilesList"><div class="empty-mini">暂无已回传文件</div></div>
             <div class="preview-wrap">
               <div class="sub-hdr"><span id="previewFileName">文件预览</span></div>
-              <pre class="preview-pre" id="previewFileContent">选择左侧任意文本 / Touchstone / CSV 结果文件进行检查...</pre>
+              <pre class="preview-pre" id="previewFileContent">选择文件查看内容</pre>
             </div>
           </div>
-        </div>
+        </details>
       </div>
     </div>
   </div>
@@ -746,6 +779,8 @@ bkill 1005</pre>
   <div class="toast-stack" id="toastStack"></div>
 
   <script src="/static/js/api.js"></script>
+  <script src="/static/js/hfss-progress.js"></script>
+  <script src="/static/js/job-resources.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

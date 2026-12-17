@@ -21,9 +21,11 @@
     pollTimer: null,
     loadingOverview: false,
     overviewUrl: "",
+    schedulerProtocol: 0,
     demoRoot: "",
     workers: [],
     jobs: [],
+    cancelRequests: new Set(),
     users: [],
     statusFilter: "ALL",
     solverFilter: "ALL",
@@ -31,8 +33,7 @@
     selectedSolver: "hspice",
     submitMode: "server_path",
     drawerJobId: null,
-    drawerLastLogId: 0,
-    drawerLogsText: "",
+    drawerView: null,
     drawerPreviewFile: "",
     browseCurrentPath: "",
     browseParentPath: "",
@@ -104,6 +105,8 @@
   // -------------------------------------------------------------------------
   function showAuthScreen() {
     state.user = null;
+    state.drawerView = null;
+    state.drawerJobId = null;
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -191,6 +194,7 @@
       updateCliCheatsheet(masterUrl);
 
       const ov = ovRes.overview;
+      state.schedulerProtocol = ovRes.scheduler_protocol || 0;
       $("kpiNodesOnline").textContent = ov.nodes_online;
       $("kpiNodesSub").textContent = `/ ${ov.nodes_total} 台 (暂停 ${ov.nodes_drained})`;
       $("kpiNodesMeta").textContent =
@@ -204,7 +208,7 @@
       $("kpiCoresBar").style.width = `${ov.cpu_usage_percent ?? 0}%`;
       $("kpiCoreCapacity").textContent = !online.length ? "暂无在线节点"
         : ov.cores_available == null ? `已上报 ${cpuCount} / ${online.length} 台`
-        : `预估可用 ${ov.cores_available} / ${ov.cores_total} 核`;
+        : `预估空闲 ${ov.cores_available} / ${ov.cores_total} 核`;
 
       $("kpiRamUsage").textContent = percent(ov.ram_usage_percent);
       $("kpiRamBar").style.width = `${ov.ram_usage_percent ?? 0}%`;
@@ -238,11 +242,19 @@
     return w.status !== "OFFLINE" && !w.logical_cores && !w.physical_cores && w.cpu_usage_percent == null;
   }
 
+  function workerVersion(w) {
+    return (w?.tags || []).filter((tag) => /^v\d+\.\d+$/.test(tag)).pop() || "";
+  }
+
+  function needsCancelUpdate(w) {
+    return ["v2.1", "v2.2"].includes(workerVersion(w));
+  }
+
   function renderHostLoad(w) {
     const cpuDetail = needsWorkerUpdate(w) ? "请更新 Worker"
       : w.status === "DRAINED" ? "已暂停分发"
       : w.available_cores == null ? `— / ${w.core_capacity} 核`
-      : `预估可用 ${w.available_cores} / ${w.core_capacity} 核`;
+      : `预估空闲 ${w.available_cores} / ${w.core_capacity} 核`;
     const ramDetail = `已用 ${gb(w.ram_used_gb)} / ${gb(w.total_ram_gb)} GB`;
     function meter(label, value, detail, color) {
       return `<div class="load-meter">
@@ -251,10 +263,11 @@
         <div class="load-detail">${detail}</div>
       </div>`;
     }
+    const exclusive = state.schedulerProtocol >= 2 && w.allocated_cores > 0;
     return `<div class="host-bars">
       ${meter("CPU", w.cpu_usage_percent, cpuDetail, "blue")}
       ${meter("内存", w.ram_usage_percent, ramDetail, "amber")}
-    </div>`;
+    </div>${exclusive ? '<div class="muted-sm">整机独占中，暂不接新作业</div>' : ""}`;
   }
 
   function renderCompactHosts() {
@@ -298,7 +311,7 @@
         const solverChips = Object.entries(w.solvers || {})
           .map(([sname, sinfo]) => {
             const tag = sinfo.installed ? "REAL" : "SIM";
-            return `<span class="solver-badge solver-${esc(sname)}" title="${esc(sinfo.exe || "Prototype Mock Engine")}">${esc(sname.toUpperCase())}·${tag}</span>`;
+            return `<span class="solver-badge solver-${esc(sname)}" title="${esc(sinfo.exe || "Prototype Mock Engine")}">${esc(sname.toUpperCase())}·${tag}${sinfo.version ? " " + esc(sinfo.version) : ""}</span>`;
           })
           .join("");
 
@@ -309,8 +322,19 @@
         const sampledAt = Math.max(w.cpu_sample_at || 0, w.ram_sample_at || 0);
         const sample = w.cpu_usage_percent == null && w.ram_used_gb == null
           ? (isOffline ? "节点离线" : "暂无有效采样") : `采样于 ${fmtTime(sampledAt)}`;
-        const outdatedNotice = needsWorkerUpdate(w)
+        const version = workerVersion(w);
+        const upgrade = w.worker_id === "win-zzm" && ({ "v2.2": "v2.3", "v2.3": "v2.5", "v2.4": "v2.5" })[version];
+        const updateTitle = { "v2.3": "修复 bkill", "v2.4": "实时查看 HFSS 收敛与扫频", "v2.5": "启用资源复检与 AEDT 参数核对" };
+        const outdatedNotice = upgrade
+          ? `<div class="host-warn">
+              <strong>zzm 专用升级包 · ${updateTitle[upgrade]}</strong>
+              <div>暂停分发并等作业结束，在 zzm 解压后运行 Upgrade.cmd。保留原配置，确认 ${upgrade} 后恢复调度。</div>
+              <a class="btn btn-xs btn-primary" href="/static/updates/JobQueue-zzm-${upgrade}.zip" download>下载 ${upgrade} 升级包</a>
+            </div>`
+          : needsWorkerUpdate(w)
           ? '<div class="host-warn">此节点未上报 CPU 负载。待作业结束后，请下载下方新版 Worker 套件并重启节点进程。</div>'
+          : !isOffline && needsCancelUpdate(w)
+          ? '<div class="host-warn">求解器没有输出时，旧版 Worker 可能无法响应 bkill。请在空闲时升级至 v2.3 或更高版本。</div>'
           : "";
 
         const adminBtns = isAdmin
@@ -324,7 +348,7 @@
           <div class="host-top">
             <div>
               <div class="host-name">${esc(w.hostname)}</div>
-              <div class="host-ip">${esc(w.ip_address)} · ${esc(w.os_info)}</div>
+              <div class="host-ip">${esc(w.ip_address)} · ${esc(w.os_info)}${version ? ` · Worker ${esc(version)}` : ""}</div>
             </div>
             <span class="pill-badge st-${esc(w.status)}">${esc(w.status)}</span>
           </div>
@@ -332,11 +356,13 @@
           ${renderHostLoad(w)}
           <div class="host-capacity">
             <div>${hardware}${threads}${!w.physical_cores && w.logical_cores ? "（按逻辑处理器估算）" : ""}</div>
-            <div>调度预留 ${w.allocated_cores} / ${w.cpu_cores} 核 · ${gb(w.allocated_ram_gb)} GB</div>
+            <div>调度预留 ${w.allocated_cores} / ${w.core_capacity ?? w.cpu_cores} 核 · ${gb(w.allocated_ram_gb)} GB</div>
+            ${state.schedulerProtocol >= 2 ? `<div>可派内存 ${gb(w.dispatch_ram_gb)} GB · 系统余量 ${gb(w.ram_reserve_gb)} GB</div>` : ""}
             <div class="sample-time">${sample}</div>
           </div>
 
           <div class="host-solvers">${solverChips}</div>
+          ${state.schedulerProtocol >= 2 && !isOffline && !(w.protocol >= 2) ? '<div class="host-warn">当前 Worker 协议不支持真实 AEDT 作业，请升级至 v2.5 或以上。</div>' : ""}
           ${outdatedNotice}
 
           <div class="host-foot">
@@ -351,13 +377,26 @@
   function syncTargetHostSelect() {
     const sel = $("subTargetHost");
     const current = sel.value;
-    const opts = ['<option value="">自动负载均衡 (Auto Schedule)</option>'];
+    const opts = ['<option value="">自动调度</option>'];
+    const versions = new Set();
     for (const w of state.workers) {
-      const label = `${w.hostname} (${w.ip_address} · ${w.cpu_cores}C/${w.total_ram_gb.toFixed(0)}G · ${w.status})`;
+      if (w.solvers?.ansys?.version) versions.add(w.solvers.ansys.version);
+      const memory = state.schedulerProtocol >= 2 ? `可派 ${gb(w.dispatch_ram_gb)} GB` : `${gb(w.total_ram_gb)} GB`;
+      const status = state.schedulerProtocol >= 2 && w.status === "ONLINE" && w.allocated_cores > 0
+        ? "整机独占中" : w.status;
+      const label = `${w.hostname} · ${w.core_capacity ?? w.cpu_cores} 核 · ${memory} · ${status}`;
       opts.push(`<option value="${esc(w.hostname)}">${esc(label)}</option>`);
     }
-    sel.innerHTML = opts.join("");
-    if (current) sel.value = current;
+    // Never turn a strict pin into an automatic job when a host disappears.
+    if (current && !state.workers.some((w) => w.hostname === current)) {
+      opts.push(`<option value="${esc(current)}">${esc(current)} · 未注册</option>`);
+    }
+    if (document.activeElement !== sel) {
+      sel.innerHTML = opts.join("");
+      sel.value = current;
+    }
+    $("solverVersions").innerHTML = Array.from(versions, (v) => `<option value="${esc(v)}"></option>`).join("");
+    updateCliPreview();
   }
 
   async function refreshJobs() {
@@ -383,7 +422,50 @@
     if (rs === "PULLED_BY_CLI") return `<div>CLI 已拉回 (${fileCnt} 文件)</div>`;
     if (rs === "READY_FOR_DOWNLOAD") return `<div>结果就绪待下载 (${fileCnt} 文件)</div>`;
     if (rs === "WRITEBACK_FAILED") return `<div style="color:var(--rose)">写回目录异常</div>`;
+    if (job.status === "CANCELLED") return `<div class="muted-sm">已取消</div>`;
     return `<div class="muted-sm">等待回传</div>`;
+  }
+
+  function jobStatus(job) {
+    const isTerminal = ["SUCCEEDED", "FAILED", "CANCELLED"].includes(job.status);
+    const canControl = state.user?.role === "admin" || job.submit_user === state.user?.username;
+    const reconciling = job.status === "RECONCILING";
+    const cancellable = ["QUEUED", "DISPATCHED", "RUNNING"].includes(job.status) || (reconciling && job.reconcile_from !== "STAGE_OUT");
+    const pending = cancellable && (job.cancel_requested || state.cancelRequests.has(job.job_id));
+    const worker = pending && job.cancel_requested && state.workers.find((w) => w.worker_id === job.assigned_worker_id);
+    const legacy = needsCancelUpdate(worker);
+    return {
+      isTerminal,
+      canControl,
+      canCancel: canControl && cancellable,
+      pending,
+      warning: reconciling ? "节点失联，保留原预留，等待核实" : legacy ? "旧版 Worker 可能延迟响应" : "",
+      badge: reconciling ? job.status : pending ? "CANCELLING" : job.status,
+      label: reconciling ? (job.cancel_requested ? "待核实 · 已申请取消" : "待核实")
+        : pending ? (job.cancel_requested ? "等待 Worker 停止" : "正在提交终止请求") : job.status,
+    };
+  }
+
+  async function requestCancel(jid) {
+    if (!jid || state.cancelRequests.has(jid)) return;
+    state.cancelRequests.add(jid);
+    renderJobs();
+    if (state.drawerJobId === jid) $("drawerKillBtn").disabled = true;
+    try {
+      const { job } = await JQApi.cancelJob(jid);
+      const index = state.jobs.findIndex((j) => j.job_id === jid);
+      if (index !== -1) state.jobs[index] = job;
+      if (state.drawerJobId === jid) renderDrawerStatus(job);
+      toast(`任务 #${jid} · ${jobStatus(job).label}`);
+    } catch (err) {
+      if (state.drawerJobId === jid) $("drawerKillBtn").disabled = false;
+      toast(err.message, true);
+    } finally {
+      state.cancelRequests.delete(jid);
+      renderJobs();
+      refreshJobs();
+      refreshDrawer();
+    }
   }
 
   function renderJobs() {
@@ -401,21 +483,16 @@
       return;
     }
 
-    const isAdmin = state.user?.role === "admin";
-    const curUsername = state.user?.username || "";
-
     tbody.innerHTML = filtered
       .map((j) => {
-        const isTerminal = ["SUCCEEDED", "FAILED", "CANCELLED"].includes(j.status);
-        const canControl = isAdmin || j.submit_user === curUsername;
+        const { isTerminal, canControl, canCancel, pending, warning, badge, label } = jobStatus(j);
         const cleanTag = j.cleanup_verified
           ? `<span class="clean-tag" title="${esc(j.cleanup_detail)}">零残留已验证</span>`
           : isTerminal
           ? `<span class="clean-tag" style="color:var(--amber);background:var(--amber-soft);border-color:var(--amber-border)">清理核查中</span>`
           : "";
         const hasZip = Boolean(j.result_zip_path && (j.returned_files || []).length > 0 && canControl);
-        const queueReasonHtml =
-          j.status === "QUEUED" && j.queue_reason ? `<div class="queue-reason">${esc(j.queue_reason)}</div>` : "";
+        const reason = warning || (j.status === "QUEUED" && j.queue_reason);
 
         return `
         <tr data-job-id="${j.job_id}">
@@ -433,22 +510,22 @@
           </td>
           <td class="mono" style="font-size:12px;">
             <div>${j.req_cores}C / ${j.req_ram_gb}G</div>
-            <div class="muted-sm">q:${esc(j.queue)}${j.target_host ? " → " + esc(j.target_host) : ""}</div>
+            <div class="muted-sm">${esc(j.queue)} · ${esc(placementLabel(j))}</div>
           </td>
           <td class="mono">${esc(j.assigned_worker_host || "-")}</td>
           <td>
-            <span class="pill-badge st-${esc(j.status)}">${esc(j.status)}</span>
-            ${queueReasonHtml}
+            <span class="pill-badge st-${esc(badge)}">${esc(label)}</span>
+            ${reason ? `<div class="queue-reason">${esc(reason)}</div>` : ""}
           </td>
           <td>
             ${formatReturnCell(j)}
             ${cleanTag}
           </td>
-          <td class="text-right" onclick="event.stopPropagation()">
+          <td class="text-right" data-job-actions>
             <div style="display:inline-flex;gap:5px;">
               <button type="button" class="btn btn-xs btn-secondary" data-action="inspect" data-jid="${j.job_id}">详情</button>
               ${hasZip ? `<a class="btn btn-xs btn-secondary" href="/api/jobs/${j.job_id}/result.zip">ZIP</a>` : ""}
-              ${!isTerminal && canControl ? `<button type="button" class="btn btn-xs btn-danger" data-action="kill" data-jid="${j.job_id}">bkill</button>` : ""}
+              ${canCancel ? `<button type="button" class="btn btn-xs btn-danger" data-action="kill" data-jid="${j.job_id}" ${pending ? "disabled" : ""}>bkill</button>` : ""}
             </div>
           </td>
         </tr>`;
@@ -528,12 +605,43 @@ bkill 1005`;
   // -------------------------------------------------------------------------
   // Submit Modal, Folder Browser & Job Drawer
   // -------------------------------------------------------------------------
+  function placementLabel(job) {
+    return job.target_host ? "仅限 " + job.target_host : job.preferred_host ? "优先 " + job.preferred_host : "自动调度";
+  }
+
+  function dispatchOptions() {
+    const upgraded = state.schedulerProtocol >= 2;
+    const host = $("subTargetHost").value;
+    const prefer = upgraded && host && $("subPreferHost").checked;
+    const ansys = state.selectedSolver === "ansys";
+    const mode = $("subSolverMode").value;
+    const version = upgraded && ansys && mode !== "mock" ? $("subSolverVersion").value.trim() : "";
+    return {
+      target_host: prefer ? "" : host,
+      preferred_host: prefer ? host : "",
+      solver_version: version,
+      // An older Master treats auto as permission to substitute a mock solver.
+      solver_mode: !upgraded && ansys && mode === "auto" ? "real" : mode,
+    };
+  }
+
   function updateCliPreview() {
     const s = state.selectedSolver;
+    const upgraded = state.schedulerProtocol >= 2;
+    const ansys = s === "ansys";
+    const opts = dispatchOptions();
+    const host = $("subTargetHost").value;
+    $("hostFallback").classList.toggle("hidden", !host || !upgraded);
+    $("solverVersionField").classList.toggle("hidden", !(upgraded && ansys && opts.solver_mode !== "mock"));
+    $("subSolverMode").querySelector('[value="auto"]').textContent = ansys ? "自动 · 仅真实 AEDT" : "自动 · 真实优先，可用模拟";
+    const policy = !host ? "自动选择可用节点，资源不足时排队。"
+      : opts.preferred_host ? "优先在所选节点运行，条件不满足时可改派。" : "仅在所选节点运行，资源不足时等待该节点。";
+    const engine = !ansys ? "" : opts.solver_mode === "mock" ? "本次为模拟测试，不会运行 AEDT。"
+      : "需要真实 AEDT，软件不可用时排队。";
+    $("dispatchHint").textContent = policy + engine;
     const n = $("subCores").value || 2;
     const m = $("subRam").value || 4;
     const q = $("subQueue").value || "normal";
-    const h = $("subTargetHost").value;
     const d = state.submitMode === "server_path" ? $("subOperatorDir").value.trim() || "D:\\sims\\project" : ".\\project";
     const e =
       state.submitMode === "server_path"
@@ -542,7 +650,10 @@ bkill 1005`;
     const a = $("subExtraArgs").value.trim();
 
     let cmd = `bsub -s ${s} -q ${q} -n ${n} -M ${m} -d "${d}" -e "${e}"`;
-    if (h) cmd += ` -m ${h}`;
+    if (opts.target_host) cmd += ` -m "${opts.target_host}"`;
+    if (opts.preferred_host) cmd += ` --preferred-host "${opts.preferred_host}"`;
+    if (opts.solver_version) cmd += ` --solver-version "${opts.solver_version}"`;
+    if (opts.solver_mode !== "auto") cmd += ` --mode ${opts.solver_mode}`;
     if (a) cmd += ` -a "${a}"`;
     cmd += " --wait";
     $("cliPreviewText").textContent = cmd;
@@ -559,16 +670,23 @@ bkill 1005`;
     const errEl = $("submitErrorBanner");
     errEl.classList.add("hidden");
 
-    const cores = parseInt($("subCores").value, 10) || 2;
-    const ram = parseFloat($("subRam").value) || 4;
-    const queue = $("subQueue").value;
-    const targetHost = $("subTargetHost").value;
-    const solverMode = $("subSolverMode").value;
-    const jobName = $("subJobName").value.trim();
-    const extraArgs = $("subExtraArgs").value.trim();
-    const opHost = state.user?.default_operator_host || "";
-
     try {
+      const cores = $("subCores").valueAsNumber;
+      const ram = $("subRam").valueAsNumber;
+      if (!Number.isInteger(cores) || !$("subCores").checkValidity()) throw new Error("请填写有效的 CPU 核数。");
+      if (!Number.isFinite(ram) || !$("subRam").checkValidity()) throw new Error("请以 0.5 GB 为单位填写预计峰值内存。");
+      const params = {
+        ...dispatchOptions(),
+        job_name: $("subJobName").value.trim(),
+        operator_host: state.user?.default_operator_host || "",
+        queue: $("subQueue").value,
+        solver: state.selectedSolver,
+        extra_args: $("subExtraArgs").value.trim(),
+        req_cores: cores,
+        req_ram_gb: ram,
+        return_mode: "outputs_only",
+      };
+      if (params.solver_version && !/^[a-zA-Z0-9. _-]+$/.test(params.solver_version)) throw new Error("请填写有效的 AEDT 版本，例如 2026.1。");
       $("confirmSubmitBtn").disabled = true;
       $("confirmSubmitBtn").textContent = "打包分发中...";
 
@@ -577,20 +695,7 @@ bkill 1005`;
         const operatorDir = $("subOperatorDir").value.trim();
         const entryFile = $("subEntryFilePath").value.trim();
         if (!operatorDir || !entryFile) throw new Error("请填写操作机仿真工程目录与入口主文件名。");
-        res = await JQApi.submitPath({
-          job_name: jobName,
-          operator_host: opHost,
-          operator_dir: operatorDir,
-          queue,
-          solver: state.selectedSolver,
-          solver_mode: solverMode,
-          entry_file: entryFile,
-          extra_args: extraArgs,
-          req_cores: cores,
-          req_ram_gb: ram,
-          target_host: targetHost,
-          return_mode: "outputs_only",
-        });
+        res = await JQApi.submitPath({ ...params, operator_dir: operatorDir, entry_file: entryFile });
       } else {
         const folderFiles = Array.from($("uploadFolderInput").files || []);
         const zipFile = ($("uploadZipInput").files || [])[0];
@@ -599,18 +704,9 @@ bkill 1005`;
         if (!folderFiles.length && !zipFile) throw new Error("请选择一个工程文件夹或 .ZIP 压缩包。");
 
         const fd = new FormData();
-        fd.append("job_name", jobName);
-        fd.append("operator_host", opHost);
+        for (const [field, value] of Object.entries(params)) fd.append(field, String(value));
         fd.append("submit_mode", "web_upload");
-        fd.append("queue", queue);
-        fd.append("solver", state.selectedSolver);
-        fd.append("solver_mode", solverMode);
         fd.append("entry_file", entryFile);
-        fd.append("extra_args", extraArgs);
-        fd.append("req_cores", String(cores));
-        fd.append("req_ram_gb", String(ram));
-        fd.append("target_host", targetHost);
-        fd.append("return_mode", "outputs_only");
 
         if (zipFile) {
           fd.append("archive", zipFile);
@@ -661,38 +757,287 @@ bkill 1005`;
     }
   }
 
+  function trend(series, key, color, label, unit, target, idleText) {
+    const samples = series.filter((p) => Number.isFinite(p[key]));
+    if (!samples.length) return `<div class="solve-empty">${idleText}</div>`;
+    // Use a logarithmic axis only for positive values spanning more than a decade.
+    const values = samples.map((p) => p[key]);
+    if (target != null) values.push(target);
+    const lo = Math.min(...values), hi = Math.max(...values);
+    const log = lo > 0 && hi > lo * 10;
+    const scale = (v) => log ? Math.log10(v) : v;
+    const y = (v) => 57 - 50 * (scale(v) - scale(lo)) / (scale(hi) - scale(lo) || 1);
+    const first = samples[0].n, last = series.at(-1).n;
+    const x = (n) => last === first ? 225 : 5 + 440 * (n - first) / (last - first);
+    let path = "", previous = -1;
+    const dots = samples.map((p) => {
+      path += `${previous === p.n - 1 ? "L" : "M"}${x(p.n)} ${y(p[key])} `;
+      previous = p.n;
+      return `<circle cx="${x(p.n)}" cy="${y(p[key])}" r="${p.n === last ? 3.8 : 2.5}" fill="${color}"><title>${label} ${p.n} · ${p[key]}${unit}${p.frequency ? " · " + esc(p.frequency) : ""}</title></circle>`;
+    }).join("");
+    const threshold = target == null ? "" : `<path d="M4 ${y(target)} H446" stroke="var(--emerald)" stroke-dasharray="5 4"><title>目标 ${target}</title></path>`;
+    return `<svg viewBox="0 0 450 64" preserveAspectRatio="none" role="img" aria-label="${label} ${first} 到 ${last} 的误差趋势">
+      <path d="M4 7 H446 M4 32 H446 M4 57 H446" stroke="var(--border)" fill="none" />
+      ${threshold}<path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>${dots}
+      </svg><div class="solve-caption"><span>${label} ${first}</span><span>${lo}${unit} – ${hi}${unit}${log ? " · 对数轴" : ""}</span><span>${last === first ? "" : label + " " + last}</span></div>`;
+  }
+
+  function renderSolve(view) {
+    const job = view.job;
+    const show = job?.solver === "ansys";
+    $("solvePanel").classList.toggle("hidden", !show);
+    if (!show) return;
+    const s = view.progress.snapshot(view.scope);
+    const ended = ["SUCCEEDED", "CANCELLED", "FAILED", "STAGE_OUT"].includes(job.status);
+    const mock = s.mock || job.solver_mode === "mock";
+    const scope = $("solveScope");
+    scope.classList.toggle("hidden", s.keys.length < 2);
+    if (s.keys.length > 1 && scope.options.length !== s.keys.length) {
+      scope.replaceChildren(new Option("跟随最新记录", ""), ...s.keys.map((k) => new Option(k, k)));
+      scope.value = view.scope;
+    }
+    const label = job.status === "QUEUED" ? "等待分发" : s.title;
+    $("solveStage").textContent = (ended ? "最后阶段 · " : "") + label;
+    const source = mock ? "模拟数据" : s.archived ? "回传记录" : s.detailed ? "求解记录" : "批处理日志";
+    $("solveSource").textContent = source + (s.lastTime && !s.archived ? " · 最近进度 " + fmtTime(s.lastTime) : "");
+    const newest = s.passes.at(-1);
+    const delta = s.passes.findLast((v) => v.delta != null);
+    const basis = s.points.at(-1);
+    const error = s.points.findLast((v) => v.error != null);
+    const converged = s.converged === true ? "已收敛" : s.converged === false ? (ended ? "未收敛" : "尚未收敛") : "";
+    const passText = s.pass ? "Pass " + s.pass : "—";
+    const mesh = newest?.tets ? newest.tets.toLocaleString("en-US") + " 个四面体" : "网格数未上报";
+    const dotLabel = basis ? "第 " + basis.n + " 个基点"
+      : s.discrete?.current ? "第 " + s.discrete.current + " / " + s.discrete.total + " 点"
+      : s.discrete ? "完成 " + s.discrete.done + " / " + s.discrete.total + " 点" : "—";
+    const deltaCaption = delta && delta.n !== s.pass ? "Pass " + delta.n + " 的 ΔS" : "最大 ΔS";
+    const errorCaption = error && error.n !== basis.n ? "基点 " + error.n + " 的 S 矩阵误差" : "S 矩阵误差";
+    const noPass = s.stage < 3 && !ended ? "等待自适应求解" : "暂未记录 ΔS";
+    const noSweep = s.stage < 4 && !ended ? "等待扫频" : basis ? "等待插值误差" : "暂无扫频误差记录";
+    $("solveMetrics").innerHTML = `
+      <div class="solve-cell">
+        <div class="solve-heading"><span>自适应收敛${s.limit ? " · 上限 " + s.limit + " 轮" : ""}</span>
+          <span class="${s.converged ? "solve-ok" : ""}">${converged}</span></div>
+        <div class="solve-values">
+          <div><b>${passText}</b><small>${mesh}</small></div>
+          <div><b>${delta?.delta ?? "—"}</b><small>${deltaCaption}${s.target != null ? " · 目标 " + s.target : ""}</small></div>
+        </div>
+        <div class="solve-plot">${trend(s.passes, "delta", "var(--brand)", "Pass", "", s.target, noPass)}</div>
+      </div>
+      <div class="solve-cell">
+        <div class="solve-heading"><span>${s.kind}扫频${s.sweep ? " · " + esc(s.sweep) : ""}</span>
+          <span>${s.output ? "输出 " + s.output + " 点" : ""}</span></div>
+        <div class="solve-values">
+          <div><b>${dotLabel}</b><small>${basis?.frequency ? "最近频率 " + esc(basis.frequency) : "频率未上报"}</small></div>
+          <div><b>${error ? error.error + "%" : "—"}</b><small>${errorCaption}</small></div>
+        </div>
+        <div class="solve-plot">${trend(s.points, "error", "var(--violet)", "基点", "%", null, noSweep)}</div>
+      </div>`;
+    const worker = state.workers.find((w) => w.worker_id === job.assigned_worker_id);
+    const notes = [];
+    if (view.archiveNote) notes.push(view.archiveNote);
+    if (!ended && !mock && !s.detailed && job.assigned_worker_id && /^v2\.[123]$/.test(workerVersion(worker))) {
+      notes.push("此节点仅上报批日志。Worker v2.4 可跟踪每轮收敛与扫频误差。");
+    }
+    if (s.kind === "插值") notes.push("基点是实际求解的采样点，输出点数包含插值结果。");
+    if (!ended && !mock && job.status === "RUNNING" && s.stage < 2) notes.push("尚未收到初始网格记录。");
+    if (s.keys.length > 1) notes.push("当前记录 " + s.key);
+    $("solveNote").textContent = notes.join(" ");
+  }
+
+  function renderResources(view) {
+    const job = view.job;
+    const { reserved, configured, accepted, measured } = view.resources.snapshot(job);
+    const ansys = job.solver === "ansys" && job.solver_mode !== "mock" && !view.progress.snapshot().mock;
+    const amount = `${job.req_cores} 核 · ${job.req_ram_gb} GB`;
+    const cpu = Number.isFinite(measured?.cpu) ? `${measured.cpu.toFixed(2)} 核` : "—";
+    const memory = Number.isFinite(measured?.memory) ? `${measured.memory.toFixed(2)} GB` : "—";
+    const peak = Number.isFinite(measured?.peak) ? `${measured.peak.toFixed(2)} GB` : "—";
+    const usage = `CPU ${cpu} · 内存 ${memory}`;
+    const sampleAt = measured?.ts ? " · " + fmtTime(measured.ts) : "";
+    const rows = [
+      ["提交申请", amount, placementLabel(job) + (job.solver_version ? " · AEDT " + job.solver_version : "")],
+      ["当前调度预留", reserved ? amount : (job.status === "QUEUED" ? "等待分配" : "无预留"),
+        reserved ? job.assigned_worker_host : (view.ended ? "已结束" : "")],
+    ];
+    if (ansys) {
+      const setting = (cfg, empty) => cfg
+        ? `${cfg.cores ?? "—"} 核 · RAM ${cfg.percent == null ? "—" : cfg.percent + "%"}`
+        : empty;
+      const limit = (cfg) => cfg?.percent != null && measured?.total > 0
+        ? `约 ${(cfg.percent * measured.total / 100).toFixed(2)} GB` : "";
+      rows.push(["Worker 下发", setting(configured, "未记录"), limit(configured)],
+        ["AEDT 日志回显", setting(accepted, "未收到回显"), limit(accepted)]);
+    }
+    rows.push(["进程树最近采样" + sampleAt, measured ? usage : "未采集", measured ? "内存峰值 " + peak : ""]);
+    $("resourceSummary").textContent = `申请 ${amount}` + (measured ? `　最近实测 ${usage} · 峰值 ${peak}` : "");
+    $("resourceGrid").innerHTML = rows.map(([label, value, detail]) =>
+      `<div><small>${esc(label)}</small><b>${esc(value)}</b><small>${esc(detail)}</small></div>`
+    ).join("");
+    const notes = [];
+    if (ansys) notes.push("RAM Limit 仅影响 AEDT 求解设置。JobQueue 未设置操作系统硬上限，进程树占用可能超过此值。");
+    if (ansys && configured && accepted && (configured.cores !== accepted.cores || configured.percent !== accepted.percent)) {
+      notes.push("注意，AEDT 回显与 Worker 下发值不一致，请核对批处理日志。");
+    }
+    if (measured?.cpu != null) notes.push("CPU 表示采样期间平均使用的逻辑核数。");
+    if (measured?.kind === "job_commit") notes.push("内存取 Windows 进程树提交量及内核记录的峰值。");
+    if (measured?.kind === "rss") notes.push("内存取进程组 RSS 之和及采样峰值。");
+    if (!measured && job.assigned_worker_host) notes.push("尚无进程树采样记录。");
+    $("resourceNote").textContent = notes.join(" ");
+    $("resourceNote").classList.toggle("hidden", notes.length === 0);
+    $("resourcePanel").classList.remove("hidden");
+  }
+
+  function renderDispatchState(job) {
+    const reconciling = job.status === "RECONCILING";
+    const stageOut = job.reconcile_from === "STAGE_OUT";
+    const canResolve = reconciling && state.user?.role === "admin" && Number.isFinite(job.reconcile_at);
+    $("dispatchNotice").classList.toggle("hidden", !reconciling && job.status !== "QUEUED");
+    $("dispatchReason").textContent = reconciling
+      ? `与 ${job.assigned_worker_host || "执行节点"} 失去联系，资源仍保留。` +
+        (job.cancel_requested ? "取消请求待确认。" : "未确认原进程结束前不会重复派发。") +
+        (stageOut ? "原任务进入过结果回写，请核对工程文件。" : "")
+      : job.queue_reason || "等待调度";
+    $("resolveActions").classList.toggle("hidden", !canResolve);
+    $("resolveRetryBtn").classList.toggle("hidden", !canResolve || stageOut || job.cancel_requested);
+    $("resolveEndBtn").textContent = job.cancel_requested ? "核实后标记已取消" : "核实后标记失败";
+  }
+
+  async function resolveExecution(action) {
+    const view = state.drawerView;
+    const job = view?.job;
+    if (state.user?.role !== "admin" || job?.status !== "RECONCILING" || !Number.isFinite(job.reconcile_at) || view.resolving) return;
+    if (action === "requeue" && (job.cancel_requested || job.reconcile_from === "STAGE_OUT")) return;
+    const outcome = action === "requeue" ? "重新排队并启动新一轮求解" : job.cancel_requested ? "标记为已取消" : "标记为失败";
+    if (!window.confirm(`请确认已在 ${job.assigned_worker_host} 核实 #${job.job_id} 的原进程树完全退出。\n确认后将释放预留资源，并将该任务${outcome}。未核实请点取消。`)) return;
+    view.resolving = true;
+    $("resolveRetryBtn").disabled = $("resolveEndBtn").disabled = true;
+    try {
+      await JQApi.resolveJob(job.job_id, action, job.reconcile_at);
+      toast(`任务 #${job.job_id} 核实结果已提交`);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      view.resolving = false;
+      if (state.drawerView === view) {
+        $("resolveRetryBtn").disabled = $("resolveEndBtn").disabled = false;
+        refreshDrawer();
+      }
+      refreshAll();
+    }
+  }
+
+  function renderLogs(view) {
+    const term = $("drawerTerminal");
+    const lines = view.logs.filter((l) => view.filter === "all" || l[view.filter]);
+    const autoScroll = $("autoScrollChk").checked;
+    const oldScroll = term.scrollTop;
+    $("issueCount").textContent = view.logs.filter((l) => l.issues).length;
+    if (lines.length) {
+      term.innerHTML = lines.map((l) => `<span class="${l.issues ? "log-issue" : l.progress ? "log-progress" : ""}">${esc(l.prefix + (view.filter === "progress" || l.archive ? HfssProgress.describe(l.text) : l.text))}</span>`).join("\n");
+    } else {
+      term.textContent = view.filter !== "all" ? "当前筛选下暂无记录" :
+        view.job?.error_message || (view.ended ? "无控制台输出" : "等待 Worker 上报日志…");
+    }
+    term.scrollTop = autoScroll ? term.scrollHeight : oldScroll;
+  }
+
+  function appendLogs(view, logs, archive = false) {
+    for (const log of logs) {
+      if (!archive && /^\[Worker [^\]]+\] Preparing isolated scratch:/.test(log.line)) {
+        // Historical attempts stay in the terminal without mixing their HFSS curves.
+        view.progress = HfssProgress.create();
+        view.scope = "";
+        $("solveScope").replaceChildren();
+      }
+      if (!archive) view.resources.ingest(log);
+      if (log.stream === "resources") continue;
+      const progress = view.job.solver === "ansys" && view.progress.ingest(log, archive);
+      if (archive && !progress) continue;
+      const issues = !archive && (log.stream === "stderr" ||
+        /\[(?:warning|error|fatal)\]|\b(?:failed|aborted|exceeded timeout)\b|错误|警告/i.test(log.line));
+      const prefix = archive ? "[回传记录] " : "[" + fmtTime(log.ts) + "] ";
+      view.logs.push({ progress, issues, archive, prefix, text: log.line });
+    }
+    // Preserve the time series independently of the console display window.
+    if (view.logs.length > 5000) view.logs = view.logs.slice(-5000);
+  }
+
+  async function loadArchivedProgress(view) {
+    // Older Workers only uploaded profile / convergence files after the solve.
+    // Reuse the owner-checked text endpoint; never download a full archive here.
+    const job = view.job;
+    const sources = HfssProgress.archiveSources(job.returned_files || []);
+    if (!sources.length) return;
+    let partial = sources.length > 16;
+    for (const f of sources.slice(0, 16)) {
+      if (state.drawerView !== view) return;
+      if (f.size > 262144) { partial = true; continue; }
+      try {
+        const data = await JQApi.previewResultFile(job.job_id, f.path);
+        if (state.drawerView !== view) return;
+        if (data.truncated || data.is_binary) { partial = true; continue; }
+        appendLogs(view, data.content.split(/\r?\n/).map((line) => ({ line, stream: f.stream })), true);
+      } catch { partial = true; }
+    }
+    if (state.drawerView !== view) return;
+    view.archiveNote = partial ? "部分历史记录过大或无法读取，可下载结果 ZIP 核对。" : "";
+    renderSolve(view);
+    renderLogs(view);
+  }
+
   async function openJobDrawer(jobId) {
     state.drawerJobId = jobId;
-    state.drawerLastLogId = 0;
-    state.drawerLogsText = "";
+    $("drawerKillBtn").classList.add("hidden");
+    state.drawerView = { progress: HfssProgress.create(), resources: JobResources.create(), lastId: 0, logs: [], filter: "all", scope: "" };
+    $("resourcePanel").open = false;
+    $("resourcePanel").classList.add("hidden");
+    $("dispatchNotice").classList.add("hidden");
+    $("resolveRetryBtn").disabled = $("resolveEndBtn").disabled = false;
+    $("solvePanel").classList.add("hidden");
+    $("solveScope").replaceChildren();
+    $("drawerFiles").open = false;
+    $("drawerFiles").classList.add("hidden");
+    $("drawerDownloadZipBtn").classList.add("hidden");
+    $("issueCount").textContent = "0";
+    $("logFilters").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.filter === "all")));
     state.drawerPreviewFile = "";
     $("drawerTerminal").textContent = "正在连接任务日志...";
     $("previewFileName").textContent = "文件预览";
-    $("previewFileContent").textContent = "选择左侧任意文本 / Touchstone / CSV 结果文件进行检查...";
+    $("previewFileContent").textContent = "选择文件查看内容";
     $("jobDrawer").classList.remove("hidden");
     await refreshDrawer();
+  }
+
+  function renderDrawerStatus(job) {
+    const status = jobStatus(job);
+    $("drawerStatusBadge").textContent = status.label;
+    $("drawerStatusBadge").className = `pill-badge st-${status.badge}`;
+    $("drawerKillBtn").disabled = status.pending;
+    $("drawerKillBtn").classList.toggle("hidden", !status.canCancel);
+    return status;
   }
 
   async function refreshDrawer() {
     if (!state.drawerJobId || $("jobDrawer").classList.contains("hidden")) return;
     const jid = state.drawerJobId;
+    const view = state.drawerView;
+    if (!view || view.loading) return;
+    view.loading = true;
     try {
       const [detailRes, logsRes] = await Promise.all([
         JQApi.getJobDetail(jid),
-        JQApi.getJobLogs(jid, state.drawerLastLogId),
+        JQApi.getJobLogs(jid, view.lastId),
       ]);
+      if (state.drawerView !== view) return;
       const job = detailRes.job;
-      const isAdmin = state.user?.role === "admin";
-      const canControl = isAdmin || job.submit_user === state.user?.username;
-
+      view.job = job;
       $("drawerJobIdTag").textContent = `#${job.job_id}`;
       $("drawerJobTitle").textContent = job.job_name;
-      $("drawerStatusBadge").textContent = job.status;
-      $("drawerStatusBadge").className = `pill-badge st-${job.status}`;
+      const { isTerminal, canControl, warning } = renderDrawerStatus(job);
+      renderDispatchState(job);
       $("drawerJobSub").textContent = `${job.submit_user}@${job.operator_host || "web"} · ${job.solver.toUpperCase()} (${job.solver_mode}) · ${job.req_cores}C/${job.req_ram_gb}G · 执行机: ${job.assigned_worker_host || "待分配"}`;
 
-      const isTerminal = ["SUCCEEDED", "FAILED", "CANCELLED"].includes(job.status);
-      $("drawerKillBtn").classList.toggle("hidden", isTerminal || !canControl);
       const hasZip = Boolean(job.result_zip_path && (job.returned_files || []).length > 0 && canControl);
       $("drawerDownloadZipBtn").classList.toggle("hidden", !hasZip);
       if (hasZip) $("drawerDownloadZipBtn").href = `/api/jobs/${job.job_id}/result.zip`;
@@ -702,7 +1047,7 @@ bkill 1005`;
       const flags = {
         submitted: true,
         dispatched: ["DISPATCHED", "RUNNING", "STAGE_OUT", "SUCCEEDED", "FAILED"].includes(st) || Boolean(job.assigned_worker_host),
-        running: ["RUNNING", "STAGE_OUT", "SUCCEEDED", "FAILED"].includes(st),
+        running: ["RUNNING", "STAGE_OUT", "SUCCEEDED", "FAILED"].includes(st) || Boolean(job.started_at),
         returned: ["WRITTEN_BACK", "PULLED_BY_CLI", "READY_FOR_DOWNLOAD"].includes(job.return_status),
         cleaned: Boolean(job.cleanup_verified),
       };
@@ -723,26 +1068,29 @@ bkill 1005`;
       } else if (isTerminal) {
         $("drawerCleanupStatus").innerHTML = `<span style="color:var(--amber)">未确认清理状态</span>`;
       } else {
-        $("drawerCleanupStatus").textContent = "仿真结束后自动擦除计算节点本地临时目录...";
+        $("drawerCleanupStatus").textContent = warning || "仿真结束后自动擦除计算节点本地临时目录...";
       }
       $("drawerCleanupDetail").textContent =
         job.status === "QUEUED" && job.queue_reason
           ? `排队原因: ${job.queue_reason}`
           : job.cleanup_detail || (job.error_message ? `Error: ${job.error_message}` : "-");
 
+      view.ended = isTerminal;
       const newLogs = logsRes.logs || [];
-      if (newLogs.length) {
-        const lines = newLogs.map((l) => `[${fmtTime(l.ts)}] ${l.line}`).join("\n");
-        state.drawerLogsText = state.drawerLogsText ? `${state.drawerLogsText}\n${lines}` : lines;
-        state.drawerLastLogId = logsRes.last_id;
-        const term = $("drawerTerminal");
-        term.textContent = state.drawerLogsText;
-        if ($("autoScrollChk").checked) term.scrollTop = term.scrollHeight;
-      } else if (!state.drawerLogsText && isTerminal) {
-        $("drawerTerminal").textContent = job.error_message || "(无控制台输出)";
+      appendLogs(view, newLogs);
+      view.lastId = logsRes.last_id;
+      renderResources(view);
+      if (newLogs.some((l) => l.stream !== "resources") || !view.logs.length) renderLogs(view);
+      renderSolve(view);
+      if (newLogs.length === 1000) {
+        queueMicrotask(() => { if (state.drawerView === view) refreshDrawer(); });
+      } else if (hasZip && isTerminal && job.solver === "ansys" && !view.archiveRead && !view.progress.snapshot().detailed) {
+        view.archiveRead = true;
+        loadArchivedProgress(view);
       }
 
       const files = job.returned_files || [];
+      $("drawerFiles").classList.toggle("hidden", !hasZip);
       $("drawerFileCount").textContent = files.length;
       if (files.length) {
         $("drawerFilesList").innerHTML = files
@@ -758,19 +1106,24 @@ bkill 1005`;
         $("drawerFilesList").innerHTML = `<div class="empty-mini">暂无已回传文件</div>`;
       }
     } catch {
-      // ignore transient error
+      if (state.drawerView === view) $("solveSource").textContent = "更新中断，正在重试";
+    } finally {
+      view.loading = false;
     }
   }
 
   async function previewFile(filePath) {
     if (!state.drawerJobId) return;
+    const view = state.drawerView;
     state.drawerPreviewFile = filePath;
     $("previewFileName").textContent = `预览: ${filePath}`;
     $("previewFileContent").textContent = "加载中...";
     try {
       const data = await JQApi.previewResultFile(state.drawerJobId, filePath);
+      if (view !== state.drawerView || filePath !== state.drawerPreviewFile) return;
       $("previewFileContent").textContent = data.content || "(空文件)";
     } catch (err) {
+      if (view !== state.drawerView || filePath !== state.drawerPreviewFile) return;
       $("previewFileContent").textContent = `无法预览: ${err.message}`;
     }
   }
@@ -1001,6 +1354,7 @@ bkill 1005`;
       btn.addEventListener("click", () => {
         $("solverSelector").querySelectorAll(".solver-opt").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+        if (state.selectedSolver !== btn.dataset.solver && $("subSolverMode").value === "mock") $("subSolverMode").value = "auto";
         state.selectedSolver = btn.dataset.solver;
         const def = SOLVER_DEFAULTS[state.selectedSolver] || SOLVER_DEFAULTS.custom;
         $("subEntryFilePath").value = def.entry;
@@ -1030,7 +1384,9 @@ bkill 1005`;
       const f = (e.target.files || [])[0];
       $("uploadZipStat").textContent = f ? `${f.name} (${fmtBytes(f.size)})` : "未选择 ZIP";
     });
-    ["subCores", "subRam", "subQueue", "subTargetHost", "subOperatorDir", "subEntryFilePath", "subEntryFileUpload", "subExtraArgs"].forEach((id) => {
+    $("subTargetHost").addEventListener("change", () => { $("subPreferHost").checked = false; });
+    ["subCores", "subRam", "subQueue", "subTargetHost", "subPreferHost", "subSolverMode", "subSolverVersion",
+      "subOperatorDir", "subEntryFilePath", "subEntryFileUpload", "subExtraArgs"].forEach((id) => {
       $(id).addEventListener("input", updateCliPreview);
       $(id).addEventListener("change", updateCliPreview);
     });
@@ -1104,23 +1460,15 @@ bkill 1005`;
     });
 
     // Jobs Table clicks
-    $("jobsTableBody").addEventListener("click", async (e) => {
+    $("jobsTableBody").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action]");
       if (btn) {
         const jid = Number(btn.dataset.jid);
         if (btn.dataset.action === "inspect") openJobDrawer(jid);
-        else if (btn.dataset.action === "kill") {
-          try {
-            await JQApi.cancelJob(jid);
-            toast(`已发送终止信号至任务 #${jid}`);
-            refreshJobs();
-            refreshDrawer();
-          } catch (err) {
-            toast(err.message, true);
-          }
-        }
+        else if (btn.dataset.action === "kill" && !btn.disabled) requestCancel(jid);
         return;
       }
+      if (e.target.closest("[data-job-actions]")) return;
       const tr = e.target.closest("tr[data-job-id]");
       if (tr) openJobDrawer(Number(tr.dataset.jobId));
     });
@@ -1129,18 +1477,22 @@ bkill 1005`;
     $("closeDrawerBtn").addEventListener("click", () => {
       $("jobDrawer").classList.add("hidden");
       state.drawerJobId = null;
+      state.drawerView = null;
     });
-    $("drawerKillBtn").addEventListener("click", async () => {
-      if (!state.drawerJobId) return;
-      try {
-        await JQApi.cancelJob(state.drawerJobId);
-        toast(`已发送终止信号至任务 #${state.drawerJobId}`);
-        refreshDrawer();
-        refreshJobs();
-      } catch (err) {
-        toast(err.message, true);
-      }
+    $("solveScope").addEventListener("change", (e) => {
+      state.drawerView.scope = e.target.value;
+      renderSolve(state.drawerView);
     });
+    $("logFilters").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-filter]");
+      if (!btn || !state.drawerView) return;
+      state.drawerView.filter = btn.dataset.filter;
+      $("logFilters").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+      renderLogs(state.drawerView);
+    });
+    $("drawerKillBtn").addEventListener("click", () => requestCancel(state.drawerJobId));
+    $("resolveRetryBtn").addEventListener("click", () => resolveExecution("requeue"));
+    $("resolveEndBtn").addEventListener("click", () => resolveExecution("fail"));
     $("drawerFilesList").addEventListener("click", (e) => {
       const row = e.target.closest(".rfile-row");
       if (row && row.dataset.rfile) previewFile(row.dataset.rfile);

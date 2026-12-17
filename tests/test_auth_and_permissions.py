@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -137,6 +139,60 @@ def test_registration_ownership_and_rbac_isolation(auth_client):
     users = admin_c.get("/api/users").json()["users"]
     usernames = {u["username"] for u in users}
     assert {"admin", "alice", "bob"}.issubset(usernames)
+
+
+@pytest.mark.parametrize("cancel_at", ["before_upload", "before_publish", "after_publish"])
+def test_cancel_and_result_writeback_are_mutually_exclusive(auth_client, monkeypatch, cancel_at):
+    client, tmp = auth_client
+    client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).raise_for_status()
+    project = tmp / "project"
+    project.mkdir()
+    result = project / "solution.dat"
+    result.write_bytes(b"original")
+    worker = {"worker_id": "worker1", "hostname": "node1", "cpu_usage_percent": 1,
+              "free_ram_gb": 12, "scratch_free_gb": 32}
+    client.post("/api/workers/register", json=worker).raise_for_status()
+    submitted = client.post("/api/jobs/submit_path", json={
+        "operator_dir": str(project), "entry_file": "test.cmd", "solver": "custom",
+        "req_cores": 1, "req_ram_gb": 1,
+    })
+    jid = submitted.json()["job"]["job_id"]
+    url = f"/api/jobs/{jid}"
+    assert client.post("/api/workers/worker1/lease").json()["job"]["job_id"] == jid
+    client.post(f"{url}/started", json={"worker_id": "worker1"}).raise_for_status()
+    if cancel_at == "before_upload":
+        for _ in range(2):
+            assert client.post(f"{url}/cancel").json()["job"]["cancel_requested"]
+        assert client.post(f"{url}/logs", json={"lines": []}).json()["cancel_requested"]
+        events = client.get(url).json()["events"]
+        assert sum(event["event"] == "CANCEL_REQUESTED" for event in events) == 1
+    elif cancel_at == "before_publish":
+        begin = srv_db.begin_result_writeback
+
+        def cancel_before_publish(job_id, execution_id):
+            srv_db.cancel_job(job_id)
+            return begin(job_id, execution_id)
+
+        monkeypatch.setattr(srv_db, "begin_result_writeback", cancel_before_publish)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(result.name, b"new")
+    uploaded = client.post(f"{url}/result", files={"archive": ("result.zip", buf.getvalue())})
+    if cancel_at == "after_publish":
+        assert uploaded.is_success
+        assert client.post(f"{url}/cancel").status_code == 409
+        assert result.read_bytes() == b"new"
+    else:
+        assert uploaded.status_code == 409
+        assert result.read_bytes() == b"original"
+        assert not list(srv_main.STAGING_DIR.rglob("result.zip*"))
+
+    # A stale success report must not undo a cancellation that won the race.
+    completed = client.post(f"{url}/complete", json={
+        "worker_id": "worker1", "status": "SUCCEEDED", "exit_code": 0,
+    }).json()["job"]
+    assert completed["status"] == ("SUCCEEDED" if cancel_at == "after_publish" else "CANCELLED")
 
 
 def test_api_token_rotation_and_admin_disable_revocation(auth_client):
