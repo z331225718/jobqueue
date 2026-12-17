@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from .config import DB_PATH, QUEUE_PRIORITY, ensure_directories
+from .config import DB_PATH, HEARTBEAT_TIMEOUT_SEC, QUEUE_PRIORITY, ensure_directories
 
 ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT")
 TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
@@ -148,6 +148,19 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
             """
         )
+        # Existing installations have a NOT NULL free_ram_gb but no sample times.
+        # Only an actual resource report (not job logs or leases) refreshes a sample.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(workers)")}
+        for name, sql_type in (
+            ("physical_cores", "INTEGER"),
+            ("logical_cores", "INTEGER"),
+            ("cpu_usage_percent", "REAL"),
+            ("cpu_sample_at", "REAL"),
+            ("ram_sample_at", "REAL"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE workers ADD COLUMN {name} {sql_type}")
+
         # Seed job_id sequence to start at 1001 for an authentic LSF look
         row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone()
         if row is None:
@@ -173,12 +186,39 @@ def init_db() -> None:
             )
 
 
+def _machine_cores(worker: dict[str, Any]) -> int:
+    # cpu_cores may be a user-provided scheduling quota.
+    return worker["physical_cores"] or worker["logical_cores"] or worker["cpu_cores"]
+
+
 def _decode_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
     d = dict(row)
     d["solvers"] = json.loads(d.pop("solvers_json") or "{}")
     d["tags"] = json.loads(d.pop("tags_json") or "[]")
+    cutoff = time.time() - HEARTBEAT_TIMEOUT_SEC
+    offline = d["status"] == "OFFLINE"
+    if offline or (d["cpu_sample_at"] or 0) < cutoff:
+        d["cpu_usage_percent"] = None
+    total = d["total_ram_gb"]
+    used = None
+    if not offline and (d["ram_sample_at"] or 0) >= cutoff and total > 0 and 0 <= d["free_ram_gb"] <= total:
+        used = round(total - d["free_ram_gb"], 2)
+    d["ram_used_gb"] = used
+    d["ram_usage_percent"] = round(100 * used / total, 2) if used is not None else None
+
+    # OS usage already includes running jobs. Subtracting reservations again
+    # from idle capacity would count the same work twice.
+    machine_cores = _machine_cores(d)
+    capacity = min(machine_cores, d["cpu_cores"])
+    d["core_capacity"] = capacity
+    d["available_cores"] = None
+    if d["status"] == "DRAINED":
+        d["available_cores"] = 0
+    elif d["cpu_usage_percent"] is not None:
+        idle = int(machine_cores * (100 - d["cpu_usage_percent"]) / 100)
+        d["available_cores"] = min(idle, max(0, capacity - d["allocated_cores"]))
     return d
 
 
@@ -246,13 +286,19 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                     worker_id, hostname, ip_address, os_info, cpu_cores, total_ram_gb,
                     free_ram_gb, scratch_root, scratch_free_gb, solvers_json, tags_json,
                     status, allocated_cores, allocated_ram_gb, last_heartbeat, registered_at,
-                    cleaned_jobs_count, last_cleanup_path, last_cleanup_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?, ?, ?, ?)
+                    cleaned_jobs_count, last_cleanup_path, last_cleanup_at,
+                    physical_cores, logical_cores, cpu_usage_percent, cpu_sample_at, ram_sample_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     hostname = excluded.hostname,
                     ip_address = excluded.ip_address,
                     os_info = excluded.os_info,
                     cpu_cores = excluded.cpu_cores,
+                    physical_cores = excluded.physical_cores,
+                    logical_cores = excluded.logical_cores,
+                    cpu_usage_percent = excluded.cpu_usage_percent,
+                    cpu_sample_at = excluded.cpu_sample_at,
+                    ram_sample_at = excluded.ram_sample_at,
                     total_ram_gb = excluded.total_ram_gb,
                     free_ram_gb = excluded.free_ram_gb,
                     scratch_root = excluded.scratch_root,
@@ -269,7 +315,7 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                     payload.get("os_info", "Windows"),
                     int(payload["cpu_cores"]),
                     float(payload["total_ram_gb"]),
-                    float(payload.get("free_ram_gb", payload["total_ram_gb"])),
+                    float(payload.get("free_ram_gb") or 0),
                     payload.get("scratch_root", ""),
                     float(payload.get("scratch_free_gb", 0.0)),
                     json.dumps(payload.get("solvers", {}), ensure_ascii=False),
@@ -280,6 +326,11 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                     cleaned_count,
                     last_cleanup_path,
                     last_cleanup_at,
+                    payload.get("physical_cores"),
+                    payload.get("logical_cores"),
+                    payload.get("cpu_usage_percent"),
+                    now if payload.get("cpu_usage_percent") is not None else None,
+                    now if payload.get("free_ram_gb") is not None else None,
                     status,
                 ),
             )
@@ -302,6 +353,14 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
                 conn.execute("ROLLBACK")
                 return None
             new_status = "DRAINED" if existing["status"] == "DRAINED" else "ONLINE"
+            cpu_at = existing["cpu_sample_at"]
+            ram_at = existing["ram_sample_at"]
+            if "cpu_usage_percent" in payload:
+                cpu_at = now if payload["cpu_usage_percent"] is not None else None
+            if "free_ram_gb" in payload:
+                ram_at = now if payload["free_ram_gb"] is not None else None
+            elif payload.get("total_ram_gb") not in (None, existing["total_ram_gb"]):
+                ram_at = None  # A new capacity cannot be paired with an older free-memory sample.
             solvers_json = (
                 json.dumps(payload["solvers"], ensure_ascii=False)
                 if "solvers" in payload and payload["solvers"] is not None
@@ -310,6 +369,8 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
             conn.execute(
                 """
                 UPDATE workers SET
+                    cpu_usage_percent = ?, cpu_sample_at = ?, ram_sample_at = ?,
+                    total_ram_gb = COALESCE(?, total_ram_gb),
                     free_ram_gb = COALESCE(?, free_ram_gb),
                     scratch_free_gb = COALESCE(?, scratch_free_gb),
                     ip_address = COALESCE(?, ip_address),
@@ -319,6 +380,10 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
                 WHERE worker_id = ?
                 """,
                 (
+                    payload.get("cpu_usage_percent", existing["cpu_usage_percent"]),
+                    cpu_at,
+                    ram_at,
+                    payload.get("total_ram_gb"),
                     payload.get("free_ram_gb"),
                     payload.get("scratch_free_gb"),
                     payload.get("ip_address"),
@@ -915,15 +980,27 @@ def get_job_events(job_id: int) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
-def get_cluster_overview() -> dict[str, Any]:
-    with get_conn() as conn:
-        workers = [_decode_worker(r) for r in conn.execute("SELECT * FROM workers").fetchall()]
-        online = [w for w in workers if w and w["status"] == "ONLINE"]
-        total_cores = sum(int(w["cpu_cores"]) for w in online)
-        used_cores = sum(int(w["allocated_cores"]) for w in online)
-        total_ram = sum(float(w["total_ram_gb"]) for w in online)
-        used_ram = sum(float(w["allocated_ram_gb"]) for w in online)
+def get_cluster_overview(workers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if workers is None:
+        workers = list_workers()
+    online = [w for w in workers if w["status"] == "ONLINE"]
+    total_cores = sum(w["core_capacity"] for w in online)
+    total_ram = sum(w["total_ram_gb"] for w in online)
 
+    # Do not silently treat a missing sample as an idle machine.
+    cpu_pct = available = used_ram = ram_pct = None
+    if all(w["cpu_usage_percent"] is not None for w in online):
+        available = sum(w["available_cores"] for w in online)
+        machine_cores = sum(_machine_cores(w) for w in online)
+        if machine_cores:
+            busy = sum(w["cpu_usage_percent"] * _machine_cores(w) for w in online)
+            cpu_pct = round(busy / machine_cores, 2)
+    if all(w["ram_used_gb"] is not None for w in online):
+        used_ram = round(sum(w["ram_used_gb"] for w in online), 2)
+        if total_ram:
+            ram_pct = round(100 * used_ram / total_ram, 2)
+
+    with get_conn() as conn:
         counts_rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status").fetchall()
         status_counts = {r["status"]: int(r["cnt"]) for r in counts_rows}
 
@@ -943,9 +1020,13 @@ def get_cluster_overview() -> dict[str, Any]:
             "nodes_drained": sum(1 for w in workers if w and w["status"] == "DRAINED"),
             "nodes_offline": sum(1 for w in workers if w and w["status"] == "OFFLINE"),
             "cores_total": total_cores,
-            "cores_used": used_cores,
+            "cores_used": sum(w["allocated_cores"] for w in online),
+            "cores_available": available,
+            "cpu_usage_percent": cpu_pct,
             "ram_total_gb": round(total_ram, 2),
-            "ram_used_gb": round(used_ram, 2),
+            "ram_used_gb": used_ram,
+            "ram_usage_percent": ram_pct,
+            "ram_allocated_gb": round(sum(w["allocated_ram_gb"] for w in online), 2),
             "jobs_queued": status_counts.get("QUEUED", 0),
             "jobs_running": status_counts.get("DISPATCHED", 0)
             + status_counts.get("RUNNING", 0)

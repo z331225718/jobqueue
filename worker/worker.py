@@ -23,6 +23,7 @@ import shutil
 import socket
 import stat
 import string
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,18 +34,18 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # ---------------------------------------------------------------------------
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.1"
+WORKER_VERSION = "2.2"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "server_url": "http://127.0.0.1:8000",
     "poll_interval_sec": 1.5,
-    "heartbeat_interval_sec": 5.0,
+    "heartbeat_interval_sec": 2.0,
     "tags": ["windows", "lan", "eda"],
     "solvers": {
         "ansys": {
@@ -100,8 +101,120 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 
 # ---------------------------------------------------------------------------
-# Windows Hardware Telemetry & Win32 Process Tree Isolation
+# Hardware Telemetry & Win32 Process Tree Isolation
 # ---------------------------------------------------------------------------
+
+
+def _windows_physical_cores() -> int | None:
+    # RelationProcessorCore returns one variable-sized record per physical core.
+    query = ctypes.windll.kernel32.GetLogicalProcessorInformationEx
+    size = ctypes.c_uint32()
+    query(0, None, ctypes.byref(size))
+    if not size.value:
+        return None
+    records = ctypes.create_string_buffer(size.value)
+    if not query(0, records, ctypes.byref(size)):
+        return None
+    offset = count = 0
+    while offset < size.value:
+        relation, length = struct.unpack_from("<II", records, offset)
+        if relation != 0 or length < 8 or offset + length > size.value:
+            return None
+        count += 1
+        offset += length
+    return count or None
+
+
+def _linux_physical_cores() -> int | None:
+    cores = set()
+    for block in Path("/proc/cpuinfo").read_text().strip().split("\n\n"):
+        fields = dict(line.split(":", 1) for line in block.splitlines() if ":" in line)
+        fields = {key.strip(): value.strip() for key, value in fields.items()}
+        if not fields.get("physical id") or not fields.get("core id"):
+            return None
+        cores.add((fields["physical id"], fields["core id"]))
+    return len(cores) or None
+
+
+def get_cpu_counts() -> tuple[int | None, int]:
+    """Keep physical cores distinct from logical processors and the job quota."""
+    logical = os.cpu_count() or 1
+    physical = None
+    try:
+        if os.name == "nt":
+            # ALL_PROCESSOR_GROUPS includes machines with more than 64 threads.
+            logical = ctypes.windll.kernel32.GetActiveProcessorCount(0xFFFF) or logical
+            physical = _windows_physical_cores()
+        elif sys.platform.startswith("linux"):
+            physical = _linux_physical_cores()
+    except (AttributeError, OSError, ValueError, struct.error):
+        pass
+    return physical, logical
+
+
+def _cpu_times() -> tuple[int, int] | None:
+    """Cumulative (idle, total) ticks. Windows kernel time already includes idle."""
+    if os.name == "nt":
+        idle, kernel, user = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
+        if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return idle.value, kernel.value + user.value
+    elif sys.platform.startswith("linux"):
+        with open("/proc/stat", encoding="ascii") as stat_file:
+            fields = stat_file.readline().split()
+        # The guest counters are already included in user and nice.
+        if len(fields) >= 6 and fields[0] == "cpu":
+            ticks = [int(v) for v in fields[1:9]]
+            return ticks[3] + ticks[4], sum(ticks)
+    return None
+
+
+def _windows_group_cpu_samples() -> Iterator[float | None]:
+    # GetSystemTimes only covers the caller's group on hosts with >64 threads.
+    class CounterValue(ctypes.Structure):
+        _fields_ = [("status", ctypes.c_uint32), ("value", ctypes.c_double)]
+
+    pdh = ctypes.windll.pdh
+    query, counter = ctypes.c_void_p(), ctypes.c_void_p()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)):
+        return
+    try:
+        path = r"\Processor Information(_Total)\% Processor Time"
+        if pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)):
+            return
+        if pdh.PdhCollectQueryData(query):
+            return
+        yield None  # Rate counters require two samples.
+        while not pdh.PdhCollectQueryData(query):
+            value = CounterValue()
+            code = pdh.PdhGetFormattedCounterValue(counter, 0x200, None, ctypes.byref(value))  # PDH_FMT_DOUBLE
+            if code or value.status not in (0, 1) or not 0 <= value.value <= 100:
+                yield None
+            else:
+                yield round(value.value, 1)
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def cpu_usage_samples(logical_cores: int) -> Iterator[float | None]:
+    """Sample once per heartbeat without blocking for an extra measurement interval."""
+    previous = None
+    while True:
+        try:
+            if os.name == "nt" and logical_cores > 64:
+                yield from _windows_group_cpu_samples()
+                yield None  # Retry a failed query on the next heartbeat.
+                continue
+            current = _cpu_times()
+        except (AttributeError, OSError, ValueError):
+            current = None
+        usage = None
+        if previous is not None and current is not None:
+            idle = current[0] - previous[0]
+            total = current[1] - previous[1]
+            if total > 0 and 0 <= idle <= total:
+                usage = round(100 * (total - idle) / total, 1)
+        previous = current
+        yield usage
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -118,19 +231,29 @@ class _MEMORYSTATUSEX(ctypes.Structure):
     ]
 
 
-def get_ram_gb() -> tuple[float, float]:
-    """Return (total_ram_gb, free_ram_gb) accurately on Windows."""
-    if os.name == "nt":
-        try:
+def get_ram_gb() -> tuple[float | None, float | None]:
+    """Report physical capacity and available memory, never synthetic load."""
+    try:
+        if os.name == "nt":
             mem = _MEMORYSTATUSEX()
             mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
-                total = round(mem.ullTotalPhys / (1024 ** 3), 2)
-                avail = round(mem.ullAvailPhys / (1024 ** 3), 2)
-                return total, avail
-        except Exception:
-            pass
-    return 16.0, 12.0
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                return None, None
+            total, avail = mem.ullTotalPhys, mem.ullAvailPhys
+        elif sys.platform.startswith("linux"):
+            info = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith(("MemTotal:", "MemAvailable:")):
+                    key, value, _ = line.split()
+                    info[key] = int(value) * 1024
+            total, avail = info["MemTotal:"], info["MemAvailable:"]
+        else:
+            return None, None
+        if total > 0 and 0 <= avail <= total:
+            return round(total / 1024**3, 2), round(avail / 1024**3, 2)
+    except (AttributeError, OSError, ValueError, KeyError):
+        pass
+    return None, None
 
 
 def get_primary_ip() -> str:
@@ -952,7 +1075,7 @@ def main() -> None:
     cfg = load_config(Path(args.config))
     server_url = (args.server or os.environ.get("JOBQUEUE_SERVER") or cfg.get("server_url") or "http://127.0.0.1:8000").strip()
     poll_interval = args.poll_interval or float(cfg.get("poll_interval_sec", 1.5))
-    hb_interval = float(cfg.get("heartbeat_interval_sec", 5.0))
+    hb_interval = float(cfg.get("heartbeat_interval_sec", DEFAULT_CONFIG["heartbeat_interval_sec"]))
 
     hostname = socket.gethostname()
     worker_id = (args.worker_id or f"win-{hostname.lower()}").strip()
@@ -963,8 +1086,10 @@ def main() -> None:
     )
     sweep_stale_scratch(scratch_root)
 
-    cpu_cores = args.cores if args.cores > 0 else (os.cpu_count() or 4)
-    total_ram_gb, free_ram_gb = get_ram_gb()
+    physical_cores, logical_cores = get_cpu_counts()
+    cpu_cores = args.cores if args.cores > 0 else (physical_cores or logical_cores)
+    samples = cpu_usage_samples(logical_cores)
+    sample_lock = threading.Lock()
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else list(cfg.get("tags", ["windows", "lan"]))
     ver_tag = f"v{WORKER_VERSION}"
     if ver_tag not in tags:
@@ -972,30 +1097,45 @@ def main() -> None:
     solvers = discover_solvers(cfg)
 
     client = MasterClient(server_url)
-    print(f"[JobQueue Worker] Host={hostname} | ID={worker_id} | Cores={cpu_cores} | RAM={total_ram_gb}GB")
+    print(f"[JobQueue Worker] Host={hostname} | ID={worker_id} | Cores={cpu_cores} "
+          f"(physical={physical_cores}, logical={logical_cores})")
     print(f"[JobQueue Worker] Master={server_url}")
     print(f"[JobQueue Worker] Ephemeral Scratch={scratch_root} (Zero-Residue Verified)")
     for sname, sinfo in solvers.items():
         mode_str = f"REAL ({sinfo['exe']})" if sinfo["installed"] else "PROTOTYPE MOCK (ready)"
         print(f"  - {sname.upper():8s}: {mode_str}")
 
-    def register_now() -> None:
+    def collect_metrics() -> dict[str, Any]:
+        # Both the lease loop and the heartbeat thread may need to re-register.
+        with sample_lock:
+            cpu_usage = next(samples)
         tot_ram, fre_ram = get_ram_gb()
+        return {
+            "cpu_usage_percent": cpu_usage,
+            "total_ram_gb": tot_ram,
+            "free_ram_gb": fre_ram,
+            "scratch_free_gb": get_disk_free_gb(scratch_root),
+            "ip_address": get_primary_ip(),
+        }
+
+    def register_now() -> None:
+        metrics = collect_metrics()
+        if metrics["total_ram_gb"] is None:
+            raise RuntimeError("Physical memory unavailable, retrying registration")
         client.json_request(
             "POST",
             "/api/workers/register",
             {
                 "worker_id": worker_id,
                 "hostname": hostname,
-                "ip_address": get_primary_ip(),
                 "os_info": f"{platform.system()} {platform.release()}",
                 "cpu_cores": cpu_cores,
-                "total_ram_gb": tot_ram,
-                "free_ram_gb": fre_ram,
+                "physical_cores": physical_cores,
+                "logical_cores": logical_cores,
                 "scratch_root": str(scratch_root),
-                "scratch_free_gb": get_disk_free_gb(scratch_root),
                 "solvers": solvers,
                 "tags": tags,
+                **metrics,
             },
         )
 
@@ -1015,15 +1155,10 @@ def main() -> None:
         """Continuously emit heartbeats even while a long multi-hour simulation is running."""
         while not stop_hb.wait(hb_interval):
             try:
-                _, fre_ram = get_ram_gb()
                 client.json_request(
                     "POST",
                     f"/api/workers/{worker_id}/heartbeat",
-                    {
-                        "free_ram_gb": fre_ram,
-                        "scratch_free_gb": get_disk_free_gb(scratch_root),
-                        "ip_address": get_primary_ip(),
-                    },
+                    collect_metrics(),
                 )
             except urllib.error.HTTPError as he:
                 if he.code == 404:

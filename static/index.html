@@ -254,11 +254,12 @@
 
             <div class="kpi-card">
               <div class="kpi-top">
-                <span>vCPU 核心调度</span>
-                <span class="kpi-ico cyan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg></span>
+                <span>集群 CPU 使用率</span>
+                <span class="kpi-ico blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg></span>
               </div>
-              <div class="kpi-number"><span id="kpiCoresUsed">0</span><small id="kpiCoresTotal">/ 0 Cores</small></div>
+              <div class="kpi-number" id="kpiCpuUsage">—</div>
               <div class="progress-bar"><div class="progress-fill blue" id="kpiCoresBar" style="width:0%"></div></div>
+              <div class="kpi-foot" id="kpiCoreCapacity" title="按在线节点的空闲物理核数向下取整，且不超过调度未预留的核数。">等待节点上报</div>
             </div>
 
             <div class="kpi-card">
@@ -266,8 +267,9 @@
                 <span>集群物理内存池</span>
                 <span class="kpi-ico amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 19v-8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8"/><path d="M2 19h20"/></svg></span>
               </div>
-              <div class="kpi-number"><span id="kpiRamUsed">0.0</span><small id="kpiRamTotal">/ 0.0 GB</small></div>
+              <div class="kpi-number" id="kpiRamUsage">—</div>
               <div class="progress-bar"><div class="progress-fill amber" id="kpiRamBar" style="width:0%"></div></div>
+              <div class="kpi-foot" id="kpiRamCapacity" title="在线节点的已用物理内存之和 / 总物理内存之和">等待节点上报</div>
             </div>
 
             <div class="kpi-card">
@@ -291,10 +293,11 @@
 
           <!-- Compact Node Status Strip -->
           <div class="surface-card">
-            <div class="card-hdr">
+            <div class="card-hdr wrap">
               <div class="card-title-row">
                 <span class="tag-code">BHOSTS</span>
-                <h3>算力节点即时快照</h3>
+                <h3>算力节点实时负载</h3>
+                <span class="muted-sm" id="loadRefreshStatus"></span>
               </div>
               <button type="button" class="link-btn" id="jumpToNodesBtn">查看集群详情与节点接入 →</button>
             </div>
@@ -359,12 +362,12 @@
         <!-- VIEW 2: COMPUTE NODES -->
         <section id="view-nodes" class="view-pane hidden">
           <div class="surface-card">
-            <div class="card-hdr">
+            <div class="card-hdr wrap">
               <div class="card-title-row">
                 <span class="tag-code">BHOSTS</span>
                 <h3>局域网计算节点资源矩阵</h3>
               </div>
-              <span class="muted-sm">管理员可暂停 (Drain) 或移除离线节点</span>
+              <span class="muted-sm" id="nodesRefreshStatus"></span>
             </div>
             <div class="hosts-grid" id="hostsGrid">
               <div class="empty-box">暂无计算节点</div>

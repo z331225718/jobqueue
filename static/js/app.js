@@ -19,6 +19,7 @@
     user: null,
     activeView: "dashboard",
     pollTimer: null,
+    loadingOverview: false,
     overviewUrl: "",
     demoRoot: "",
     workers: [],
@@ -59,6 +60,9 @@
     if (!ts) return "-";
     return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
   }
+
+  const percent = (value) => Number.isFinite(value) ? `${value.toFixed(1)}%` : "—";
+  const gb = (value) => Number.isFinite(value) ? value.toFixed(1) : "—";
 
   function toast(msg, isErr = false) {
     const el = document.createElement("div");
@@ -163,9 +167,20 @@
     await Promise.all(tasks);
   }
 
+  function showRefreshError(message) {
+    $("connPulse").classList.add("offline");
+    $("loadRefreshStatus").textContent = $("nodesRefreshStatus").textContent = message;
+  }
+
   async function refreshOverviewAndWorkers() {
+    if (state.loadingOverview) return;
+    state.loadingOverview = true;
     try {
-      const [ovRes, wRes] = await Promise.all([JQApi.getOverview(), JQApi.getWorkers()]);
+      const ovRes = await JQApi.getOverview();
+      if (!Array.isArray(ovRes.workers)) {
+        showRefreshError("主控尚未更新，请重启主控服务并刷新页面");
+        return;
+      }
       $("connPulse").classList.remove("offline");
 
       const masterUrl = ovRes.request_base_url || ovRes.recommended_url;
@@ -182,15 +197,19 @@
         ov.nodes_online > 0 ? `主控 ${ovRes.master_hostname} · 调度就绪` : "等待局域网计算节点接入";
       $("navNodesBadge").textContent = ov.nodes_online;
 
-      $("kpiCoresUsed").textContent = ov.cores_used;
-      $("kpiCoresTotal").textContent = `/ ${ov.cores_total} Cores`;
-      const corePct = ov.cores_total > 0 ? Math.min(100, Math.round((ov.cores_used / ov.cores_total) * 100)) : 0;
-      $("kpiCoresBar").style.width = `${corePct}%`;
+      state.workers = ovRes.workers;
+      const online = state.workers.filter((w) => w.status === "ONLINE");
+      const cpuCount = online.filter((w) => w.cpu_usage_percent != null).length;
+      $("kpiCpuUsage").textContent = percent(ov.cpu_usage_percent);
+      $("kpiCoresBar").style.width = `${ov.cpu_usage_percent ?? 0}%`;
+      $("kpiCoreCapacity").textContent = !online.length ? "暂无在线节点"
+        : ov.cores_available == null ? `已上报 ${cpuCount} / ${online.length} 台`
+        : `预估可用 ${ov.cores_available} / ${ov.cores_total} 核`;
 
-      $("kpiRamUsed").textContent = ov.ram_used_gb.toFixed(1);
-      $("kpiRamTotal").textContent = `/ ${ov.ram_total_gb.toFixed(1)} GB`;
-      const ramPct = ov.ram_total_gb > 0 ? Math.min(100, Math.round((ov.ram_used_gb / ov.ram_total_gb) * 100)) : 0;
-      $("kpiRamBar").style.width = `${ramPct}%`;
+      $("kpiRamUsage").textContent = percent(ov.ram_usage_percent);
+      $("kpiRamBar").style.width = `${ov.ram_usage_percent ?? 0}%`;
+      $("kpiRamCapacity").textContent = !online.length ? "暂无在线节点"
+        : `已用 ${gb(ov.ram_used_gb)} / ${gb(ov.ram_total_gb)} GB`;
 
       $("kpiJobsActive").textContent = ov.jobs_running;
       $("kpiJobsQueued").textContent = ov.jobs_queued;
@@ -203,13 +222,39 @@
       $("kpiCleanupRate").textContent = `${rate}%`;
       $("kpiCleanupCount").textContent = `(${verAudit} / ${totAudit})`;
 
-      state.workers = wRes.workers || [];
       renderCompactHosts();
       renderWorkers();
       syncTargetHostSelect();
+      $("loadRefreshStatus").textContent = `更新于 ${fmtTime(Date.now() / 1000)}`;
+      $("nodesRefreshStatus").textContent = "暂停分发的节点仍显示负载，不计入集群汇总";
     } catch {
-      $("connPulse").classList.add("offline");
+      showRefreshError("连接中断，数据已暂停刷新");
+    } finally {
+      state.loadingOverview = false;
     }
+  }
+
+  function needsWorkerUpdate(w) {
+    return w.status !== "OFFLINE" && !w.logical_cores && !w.physical_cores && w.cpu_usage_percent == null;
+  }
+
+  function renderHostLoad(w) {
+    const cpuDetail = needsWorkerUpdate(w) ? "请更新 Worker"
+      : w.status === "DRAINED" ? "已暂停分发"
+      : w.available_cores == null ? `— / ${w.core_capacity} 核`
+      : `预估可用 ${w.available_cores} / ${w.core_capacity} 核`;
+    const ramDetail = `已用 ${gb(w.ram_used_gb)} / ${gb(w.total_ram_gb)} GB`;
+    function meter(label, value, detail, color) {
+      return `<div class="load-meter">
+        <div class="bar-lbl"><span>${label}</span><strong>${percent(value)}</strong></div>
+        <div class="progress-bar"><div class="progress-fill ${color}" style="width:${value ?? 0}%"></div></div>
+        <div class="load-detail">${detail}</div>
+      </div>`;
+    }
+    return `<div class="host-bars">
+      ${meter("CPU", w.cpu_usage_percent, cpuDetail, "blue")}
+      ${meter("内存", w.ram_usage_percent, ramDetail, "amber")}
+    </div>`;
   }
 
   function renderCompactHosts() {
@@ -226,12 +271,15 @@
           .join("");
         return `
         <div class="host-pill-card">
-          <span class="pill-badge st-${esc(w.status)}">${esc(w.status)}</span>
-          <div>
-            <div class="mono" style="font-weight:700;font-size:12.5px;">${esc(w.hostname)} <span style="font-weight:400;color:var(--text-muted)">(${esc(w.ip_address)})</span></div>
-            <div class="mono" style="font-size:11px;color:var(--text-muted);">${w.allocated_cores}/${w.cpu_cores} Cores · ${w.free_ram_gb.toFixed(1)}/${w.total_ram_gb.toFixed(0)}G RAM</div>
+          <div class="host-top">
+            <div>
+              <div class="host-name">${esc(w.hostname)}</div>
+              <div class="host-ip">${esc(w.ip_address)}</div>
+            </div>
+            <span class="pill-badge st-${esc(w.status)}">${esc(w.status)}</span>
           </div>
-          <div style="display:flex;gap:4px;">${realSolvers || '<span class="muted-sm">Mock Ready</span>'}</div>
+          ${renderHostLoad(w)}
+          <div class="host-solvers">${realSolvers || '<span class="muted-sm">Mock Ready</span>'}</div>
         </div>`;
       })
       .join("");
@@ -247,9 +295,6 @@
     const isAdmin = state.user?.role === "admin";
     grid.innerHTML = state.workers
       .map((w) => {
-        const corePct = w.cpu_cores > 0 ? Math.min(100, Math.round((w.allocated_cores / w.cpu_cores) * 100)) : 0;
-        const ramUsed = Math.max(0, w.total_ram_gb - w.free_ram_gb);
-        const ramPct = w.total_ram_gb > 0 ? Math.min(100, Math.round((ramUsed / w.total_ram_gb) * 100)) : 0;
         const solverChips = Object.entries(w.solvers || {})
           .map(([sname, sinfo]) => {
             const tag = sinfo.installed ? "REAL" : "SIM";
@@ -259,11 +304,14 @@
 
         const isDrained = w.status === "DRAINED";
         const isOffline = w.status === "OFFLINE";
-        const isOutdated = !(w.tags || []).includes("v2.1");
-        const outdatedNotice =
-          isOutdated && !isOffline
-            ? `<div class="host-warn">旧版 Worker 进程：请在该节点按 Ctrl+C 停止并运行下方 PowerShell 更新指令，以启用 Ansys 2026 探测与长任务心跳。</div>`
-            : "";
+        const hardware = w.physical_cores ? `${w.physical_cores} 物理核` : "物理核数未知";
+        const threads = w.logical_cores ? ` · ${w.logical_cores} 逻辑处理器` : "";
+        const sampledAt = Math.max(w.cpu_sample_at || 0, w.ram_sample_at || 0);
+        const sample = w.cpu_usage_percent == null && w.ram_used_gb == null
+          ? (isOffline ? "节点离线" : "暂无有效采样") : `采样于 ${fmtTime(sampledAt)}`;
+        const outdatedNotice = needsWorkerUpdate(w)
+          ? '<div class="host-warn">此节点未上报 CPU 负载。待作业结束后，请下载下方新版 Worker 套件并重启节点进程。</div>'
+          : "";
 
         const adminBtns = isAdmin
           ? !isOffline
@@ -281,15 +329,11 @@
             <span class="pill-badge st-${esc(w.status)}">${esc(w.status)}</span>
           </div>
 
-          <div class="host-bars">
-            <div>
-              <div class="bar-lbl"><span>vCPU</span><span>${w.allocated_cores}/${w.cpu_cores}</span></div>
-              <div class="progress-bar"><div class="progress-fill blue" style="width:${corePct}%"></div></div>
-            </div>
-            <div>
-              <div class="bar-lbl"><span>RAM</span><span>${w.free_ram_gb.toFixed(1)}G free / ${w.total_ram_gb.toFixed(0)}G</span></div>
-              <div class="progress-bar"><div class="progress-fill amber" style="width:${ramPct}%"></div></div>
-            </div>
+          ${renderHostLoad(w)}
+          <div class="host-capacity">
+            <div>${hardware}${threads}${!w.physical_cores && w.logical_cores ? "（按逻辑处理器估算）" : ""}</div>
+            <div>调度预留 ${w.allocated_cores} / ${w.cpu_cores} 核 · ${gb(w.allocated_ram_gb)} GB</div>
+            <div class="sample-time">${sample}</div>
           </div>
 
           <div class="host-solvers">${solverChips}</div>

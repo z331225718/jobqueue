@@ -79,8 +79,7 @@ const JQApi = (() => {
       }),
 
     // Cluster & Jobs
-    getOverview: () => req("/api/overview"),
-    getWorkers: () => req("/api/workers"),
+    getOverview: () => req("/api/overview", { signal: AbortSignal.timeout?.(6000) }),
     drainWorker: (workerId, drained) =>
       req(`/api/workers/${encodeURIComponent(workerId)}/drain`, {
         method: "POST",

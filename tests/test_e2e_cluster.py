@@ -75,7 +75,7 @@ def cluster_env():
     srv_thread.start()
 
     # Wait for Master HTTP readiness
-    client = httpx.Client(base_url=base_url, timeout=10.0)
+    client = httpx.Client(base_url=base_url, timeout=10.0, trust_env=False)
     for _ in range(50):
         try:
             r = client.get("/")
@@ -160,6 +160,19 @@ def test_worker_registration_and_bootstrap_kits(cluster_env):
     w = workers[0]
     assert w["worker_id"] == "win-test-node-1"
     assert w["cpu_cores"] == 8
+    assert w["logical_cores"] > 0
+    # Registration primes the CPU counter. Read the next real heartbeat.
+    for _ in range(40):
+        snapshot = client.get("/api/overview").json()
+        w = snapshot["workers"][0]
+        if w["cpu_usage_percent"] is not None:
+            break
+        time.sleep(0.2)
+    assert w["cpu_usage_percent"] is not None
+    assert 0 <= w["cpu_usage_percent"] <= 100
+    assert snapshot["overview"]["cpu_usage_percent"] == w["cpu_usage_percent"]
+    assert w["ram_used_gb"] == round(w["total_ram_gb"] - w["free_ram_gb"], 2)
+    assert snapshot["overview"]["ram_used_gb"] == w["ram_used_gb"]
     for solver in ("ansys", "sigrity", "ads", "hspice"):
         assert solver in w["solvers"]
 

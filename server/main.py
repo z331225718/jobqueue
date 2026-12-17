@@ -61,22 +61,28 @@ if STATIC_DIR.exists():
 # ---------------------------------------------------------------------------
 
 
-class WorkerRegisterReq(BaseModel):
+class WorkerMetrics(BaseModel):
+    cpu_usage_percent: float | None = Field(None, ge=0, le=100)
+    free_ram_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
+
+
+class WorkerRegisterReq(WorkerMetrics):
     worker_id: str
     hostname: str
     ip_address: str = ""
     os_info: str = "Windows"
-    cpu_cores: int = 4
-    total_ram_gb: float = 16.0
-    free_ram_gb: float = 12.0
+    cpu_cores: int = Field(4, ge=1)
+    physical_cores: int | None = Field(None, ge=1)
+    logical_cores: int | None = Field(None, ge=1)
+    total_ram_gb: float = Field(16.0, gt=0, allow_inf_nan=False)
     scratch_root: str = ""
     scratch_free_gb: float = 0.0
     solvers: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
 
 
-class WorkerHeartbeatReq(BaseModel):
-    free_ram_gb: float | None = None
+class WorkerHeartbeatReq(WorkerMetrics):
+    total_ram_gb: float | None = Field(None, gt=0, allow_inf_nan=False)
     scratch_free_gb: float | None = None
     ip_address: str | None = None
     solvers: dict[str, Any] | None = None
@@ -413,13 +419,15 @@ def api_overview(
 ) -> dict[str, Any]:
     lan_ips = get_lan_ips()
     primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
+    workers = db.list_workers()
     return {
         "master_hostname": socket.gethostname(),
         "lan_ips": lan_ips,
         "recommended_url": f"http://{primary_ip}:{PORT}",
         "request_base_url": _infer_master_url(request),
         "demo_root": str(DEMO_ROOT),
-        "overview": db.get_cluster_overview(),
+        "workers": workers,
+        "overview": db.get_cluster_overview(workers),
     }
 
 
@@ -501,7 +509,7 @@ def api_worker_register(req: WorkerRegisterReq, request: Request) -> dict[str, A
 
 @app.post("/api/workers/{worker_id}/heartbeat")
 def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Request) -> dict[str, Any]:
-    payload = req.model_dump()
+    payload = req.model_dump(exclude_unset=True)
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
     worker = db.update_worker_heartbeat(worker_id, payload)

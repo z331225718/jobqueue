@@ -17,7 +17,7 @@ def build_worker_kit_zip(master_url: str) -> bytes:
     default_cfg = {
         "server_url": master_url,
         "poll_interval_sec": 1.5,
-        "heartbeat_interval_sec": 5.0,
+        "heartbeat_interval_sec": 2.0,
         "tags": ["windows", "lan", "eda"],
         "solvers": {
             "ansys": {
