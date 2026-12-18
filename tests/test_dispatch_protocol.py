@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 from pathlib import Path
 import sys
 import time
@@ -163,6 +164,33 @@ def test_jobs_need_complete_inputs_compatible_worker_and_live_samples(api, tmp_p
     assert lease(api, "current") is None
     api.post("/api/workers/current/heartbeat", json={"free_ram_gb":56})
     assert lease(api, "current")["job_id"] == jid
+
+
+def test_web_folder_preserves_nested_entry_and_returns_download(api, tmp_path):
+    entry = "设计/模型 B/主板 1.aedt"
+    project = {"设计/模型 A/主板 1.aedt": b"other", entry: b"selected"}
+    response = api.post("/api/jobs/submit_upload", data={
+        "submit_mode": "web_upload", "solver": "ansys", "solver_mode": "mock",
+        "entry_file": entry,
+        "relative_paths": json.dumps([f"仿真 工程/{path}" for path in project], ensure_ascii=False),
+    }, files=[("files", (Path(path).name, data)) for path, data in project.items()])
+    assert response.is_success, response.text
+    job = response.json()["job"]
+    assert job["submit_mode"] == "web_upload" and job["operator_dir"] == ""
+    assert job["entry_file"] == entry
+    with zipfile.ZipFile(tmp_path / "staging" / str(job["job_id"]) / "input.zip") as staged:
+        assert {path: staged.read(path) for path in staged.namelist()} == project
+
+    machine(api, "node").raise_for_status()
+    key = {"execution_id": lease(api, "node")["execution_id"]}
+    url = f"/api/jobs/{job['job_id']}"
+    api.post(url + "/started", params=key, json={"worker_id": "node"}).raise_for_status()
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w") as archive:
+        archive.writestr("result.txt", "simulated")
+    uploaded = api.post(url + "/result", params=key, files={"archive": ("result.zip", result.getvalue())})
+    uploaded.raise_for_status()
+    assert uploaded.json()["job"]["return_status"] == "READY_FOR_DOWNLOAD"
 
 
 def test_cancel_during_staging_never_requeues(api, tmp_path):

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JobQueue Studio · Windows LAN EDA 分布式仿真调度平台</title>
-  <link rel="stylesheet" href="/static/css/styles.css" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=native-folder" />
 </head>
 <body>
   <!-- ===================================================================== -->
@@ -517,46 +517,51 @@ bkill 1005</pre>
           <button type="button" class="solver-opt" data-solver="custom"><span class="solver-badge solver-custom">CUSTOM</span><small>批处理脚本</small></button>
         </div>
 
-        <label class="sec-lbl" style="margin-top:16px;">2. 工程输入与回传模式</label>
+        <div class="sec-lbl" style="margin-top:16px;">2. 工程来源</div>
         <div class="segmented-tabs" id="submitModeTabs">
-          <button type="button" class="seg-btn active" data-mode="server_path">操作机本地目录直连（结束后自动写回原目录）</button>
-          <button type="button" class="seg-btn" data-mode="upload">浏览器上传工程文件夹 / ZIP 压缩包</button>
+          <button type="button" class="seg-btn active" data-mode="upload" aria-pressed="true">本机上传</button>
+          <button type="button" class="seg-btn" data-mode="server_path" aria-pressed="false">主控目录直连 · 自动写回</button>
         </div>
 
-        <div id="modeServerPathPane" class="pane-box">
+        <div id="modeUploadPane" class="pane-box">
+          <div class="project-source">
+            <div class="project-selection" aria-live="polite">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><path d="M3 18V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v2"/><path d="M3 18l2-8h18l-2.1 8.5A2 2 0 0 1 19 20H5a2 2 0 0 1-2-2Z"/></svg>
+              <div>
+                <strong id="uploadName">选择本机工程</strong>
+                <div id="uploadSummary" class="muted-sm">提交时上传整个文件夹及其子目录，或选择 ZIP 压缩包。</div>
+              </div>
+              <button type="button" id="clearUploadBtn" class="link-btn hidden">移除</button>
+            </div>
+            <div class="project-pickers">
+              <button type="button" class="btn btn-secondary" id="openBrowseBtn">浏览目录…</button>
+              <button type="button" class="btn btn-secondary" id="openZipBtn">选择 ZIP…</button>
+              <input type="file" id="uploadFolderInput" hidden webkitdirectory directory multiple />
+              <input type="file" id="uploadZipInput" hidden accept=".zip" />
+            </div>
+          </div>
+          <div class="field project-entry">
+            <label id="uploadEntryLabel" for="uploadEntrySelect">入口主文件</label>
+            <select id="uploadEntrySelect" disabled><option value="">选择文件夹后自动识别</option></select>
+            <input class="hidden" type="text" id="subEntryFileUpload" autocomplete="off" />
+          </div>
+          <div id="uploadProblem" class="error-alert hidden" role="alert"></div>
+          <div class="muted-sm project-note">仿真完成后，在任务详情下载结果。原目录保持不变。</div>
+        </div>
+
+        <div id="modeServerPathPane" class="pane-box hidden">
           <div class="field-row-2-1">
             <div class="field">
-              <label>操作机工程目录 (Windows Server Path)</label>
+              <label for="subOperatorDir">主控机上的工程目录</label>
               <div class="input-btn-row">
                 <input type="text" id="subOperatorDir" placeholder="例如: F:\ansys_test" />
-                <button type="button" class="btn btn-secondary" id="openBrowseBtn">浏览目录...</button>
+                <button type="button" class="btn btn-secondary" id="openMasterBrowseBtn">浏览主控…</button>
               </div>
             </div>
             <div class="field">
-              <label>入口主文件 (Entry File)</label>
+              <label for="subEntryFilePath">入口主文件</label>
               <input type="text" id="subEntryFilePath" value="top.sp" />
             </div>
-          </div>
-        </div>
-
-        <div id="modeUploadPane" class="pane-box hidden">
-          <div class="dropzone-grid">
-            <label class="dropzone" for="uploadFolderInput">
-              <svg class="dz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              <span class="dz-title">点击选择工程文件夹（含子目录）</span>
-              <span class="dz-stat" id="uploadFolderStat">未选择文件夹</span>
-              <input type="file" id="uploadFolderInput" class="sr-only" webkitdirectory directory multiple />
-            </label>
-            <label class="dropzone" for="uploadZipInput">
-              <svg class="dz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-              <span class="dz-title">或上传已打包的 .ZIP 压缩包</span>
-              <span class="dz-stat" id="uploadZipStat">未选择 ZIP</span>
-              <input type="file" id="uploadZipInput" class="sr-only" accept=".zip" />
-            </label>
-          </div>
-          <div class="field" style="margin-top:10px;">
-            <label>文件夹 / ZIP 内的入口主文件名</label>
-            <input type="text" id="subEntryFileUpload" value="top.sp" />
           </div>
         </div>
 
@@ -781,6 +786,7 @@ bkill 1005</pre>
   <script src="/static/js/api.js"></script>
   <script src="/static/js/hfss-progress.js"></script>
   <script src="/static/js/job-resources.js"></script>
-  <script src="/static/js/app.js"></script>
+  <script src="/static/js/project-upload.js"></script>
+  <script src="/static/js/app.js?v=native-folder"></script>
 </body>
 </html>

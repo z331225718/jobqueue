@@ -31,7 +31,8 @@
     solverFilter: "ALL",
     searchQuery: "",
     selectedSolver: "hspice",
-    submitMode: "server_path",
+    submitMode: "upload",
+    upload: null,
     drawerJobId: null,
     drawerView: null,
     drawerPreviewFile: "",
@@ -104,6 +105,10 @@
   // Auth Screen vs Authenticated Shell
   // -------------------------------------------------------------------------
   function showAuthScreen() {
+    if (state.user) {
+      closeModal("browseModal");
+      closeModal("submitModal");
+    }
     state.user = null;
     state.drawerView = null;
     state.drawerJobId = null;
@@ -642,11 +647,10 @@ bkill 1005`;
     const n = $("subCores").value || 2;
     const m = $("subRam").value || 4;
     const q = $("subQueue").value || "normal";
-    const d = state.submitMode === "server_path" ? $("subOperatorDir").value.trim() || "D:\\sims\\project" : ".\\project";
-    const e =
-      state.submitMode === "server_path"
-        ? $("subEntryFilePath").value.trim() || "top.sp"
-        : $("subEntryFileUpload").value.trim() || "top.sp";
+    const d = state.submitMode === "server_path" ? $("subOperatorDir").value.trim() || "D:\\sims\\project"
+      : ".\\" + (state.upload?.files ? state.upload.name : "project");
+    const e = (state.submitMode === "server_path" ? $("subEntryFilePath").value.trim() : uploadEntry())
+      || SOLVER_DEFAULTS[s].entry;
     const a = $("subExtraArgs").value.trim();
 
     let cmd = `bsub -s ${s} -q ${q} -n ${n} -M ${m} -d "${d}" -e "${e}"`;
@@ -664,11 +668,100 @@ bkill 1005`;
   }
   function closeModal(id) {
     $(id).classList.add("hidden");
+    if (id === "submitModal") setUpload(null);
+  }
+
+  function uploadEntry() {
+    return $("uploadEntrySelect").hidden ? $("subEntryFileUpload").value.trim() : $("uploadEntrySelect").value;
+  }
+
+  function renderUploadEntry() {
+    $("uploadProblem").classList.add("hidden");
+    const project = state.upload;
+    const select = $("uploadEntrySelect");
+    const input = $("subEntryFileUpload");
+    const manual = Boolean(project && (project.archive || state.selectedSolver === "custom"));
+    select.hidden = manual;
+    input.classList.toggle("hidden", !manual);
+    input.value = "";
+    input.placeholder = "请输入相对路径，例如 " + SOLVER_DEFAULTS[state.selectedSolver].entry;
+    $("uploadEntryLabel").htmlFor = manual ? input.id : select.id;
+    select.replaceChildren(new Option("选择文件夹后自动识别", ""));
+    select.disabled = !project || manual;
+    if (select.disabled) return;
+
+    const { matches, others, selected } = ProjectUpload.choices(project.entries, state.selectedSolver);
+    select.options[0].text = matches.length > 1 ? "找到多个工程，请选择入口主文件" : "请选择入口主文件";
+    for (const [label, entries] of [[state.selectedSolver.toUpperCase(), matches], ["其他文件", others]]) {
+      if (!entries.length) continue;
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const path of entries) group.append(new Option(path, path));
+      select.append(group);
+    }
+    select.value = selected;
+  }
+
+  function setUpload(project) {
+    state.upload = project;
+    $("uploadName").textContent = project?.name || "选择本机工程";
+    $("uploadName").title = project?.name || "";
+    $("uploadSummary").textContent = !project ? "提交时上传整个文件夹及其子目录，或选择 ZIP 压缩包。"
+      : project.archive ? "ZIP 压缩包 · " + fmtBytes(project.size)
+      : `${project.files.length} 个文件 · ${fmtBytes(project.size)} · 含子目录`;
+    $("clearUploadBtn").classList.toggle("hidden", !project);
+    $("submitErrorBanner").classList.add("hidden");
+    renderUploadEntry();
+    updateCliPreview();
+  }
+
+  function chooseUpload(input) {
+    // Keep the previous selection on cancel. A fresh input also permits
+    // picking the same folder again after editing its contents on disk.
+    const files = Array.from(input.files);
+    input.value = "";
+    if (!files.length) return;
+    try {
+      if (input.id === "uploadFolderInput") {
+        setUpload(ProjectUpload.folder(files));
+      } else {
+        const archive = files[0];
+        if (!/\.zip$/i.test(archive.name)) throw new Error("请选择 ZIP 压缩包。");
+        setUpload({ archive, name: archive.name, size: archive.size });
+      }
+    } catch (err) {
+      setUpload(null);
+      $("uploadProblem").textContent = err.message;
+      $("uploadProblem").classList.remove("hidden");
+    }
+  }
+
+  function switchSubmitMode(mode) {
+    state.submitMode = mode;
+    for (const tab of $("submitModeTabs").querySelectorAll(".seg-btn")) {
+      tab.classList.toggle("active", tab.dataset.mode === mode);
+      tab.setAttribute("aria-pressed", String(tab.dataset.mode === mode));
+    }
+    $("modeServerPathPane").classList.toggle("hidden", mode !== "server_path");
+    $("modeUploadPane").classList.toggle("hidden", mode !== "upload");
+    $("submitErrorBanner").classList.add("hidden");
+    updateCliPreview();
   }
 
   async function handleSubmitJob() {
     const errEl = $("submitErrorBanner");
     errEl.classList.add("hidden");
+    if (state.submitMode === "upload" && (!state.upload || !uploadEntry())) {
+      const manual = $("uploadEntrySelect").hidden;
+      const problem = $("uploadProblem");
+      if (state.upload || problem.classList.contains("hidden")) {
+        problem.textContent = !state.upload ? "请选择工程文件夹或 ZIP 压缩包。"
+          : manual ? "请填写入口主文件的相对路径。" : "请在工程文件夹中选择入口主文件。";
+      }
+      problem.classList.remove("hidden");
+      $(!state.upload ? "openBrowseBtn" : manual ? "subEntryFileUpload" : "uploadEntrySelect").focus();
+      return;
+    }
 
     try {
       const cores = $("subCores").valueAsNumber;
@@ -697,26 +790,12 @@ bkill 1005`;
         if (!operatorDir || !entryFile) throw new Error("请填写操作机仿真工程目录与入口主文件名。");
         res = await JQApi.submitPath({ ...params, operator_dir: operatorDir, entry_file: entryFile });
       } else {
-        const folderFiles = Array.from($("uploadFolderInput").files || []);
-        const zipFile = ($("uploadZipInput").files || [])[0];
-        const entryFile = $("subEntryFileUpload").value.trim();
-        if (!entryFile) throw new Error("请填写压缩包/文件夹内的入口主文件名。");
-        if (!folderFiles.length && !zipFile) throw new Error("请选择一个工程文件夹或 .ZIP 压缩包。");
-
         const fd = new FormData();
         for (const [field, value] of Object.entries(params)) fd.append(field, String(value));
         fd.append("submit_mode", "web_upload");
-        fd.append("entry_file", entryFile);
+        fd.append("entry_file", uploadEntry());
 
-        if (zipFile) {
-          fd.append("archive", zipFile);
-        } else {
-          const rels = folderFiles.map((f) => f.webkitRelativePath || f.name);
-          fd.append("relative_paths", JSON.stringify(rels));
-          for (const f of folderFiles) {
-            fd.append("files", f, f.name);
-          }
-        }
+        ProjectUpload.appendFiles(fd, state.upload);
         res = await JQApi.submitUpload(fd);
       }
 
@@ -1257,7 +1336,7 @@ bkill 1005`;
     // Modals open/close
     $("openSubmitBtn").addEventListener("click", () => {
       if (!$("subOperatorDir").value && state.demoRoot) $("subOperatorDir").value = state.demoRoot;
-      updateCliPreview();
+      switchSubmitMode("upload");
       openModal("submitModal");
     });
     document.querySelectorAll("[data-close]").forEach((btn) => {
@@ -1358,42 +1437,38 @@ bkill 1005`;
         state.selectedSolver = btn.dataset.solver;
         const def = SOLVER_DEFAULTS[state.selectedSolver] || SOLVER_DEFAULTS.custom;
         $("subEntryFilePath").value = def.entry;
-        $("subEntryFileUpload").value = def.entry;
+        renderUploadEntry();
         $("subExtraArgs").value = def.args;
         updateCliPreview();
       });
     });
 
     $("submitModeTabs").querySelectorAll(".seg-btn").forEach((tab) => {
-      tab.addEventListener("click", () => {
-        $("submitModeTabs").querySelectorAll(".seg-btn").forEach((t) => t.classList.remove("active"));
-        tab.classList.add("active");
-        state.submitMode = tab.dataset.mode;
-        $("modeServerPathPane").classList.toggle("hidden", state.submitMode !== "server_path");
-        $("modeUploadPane").classList.toggle("hidden", state.submitMode !== "upload");
-        updateCliPreview();
-      });
+      tab.addEventListener("click", () => switchSubmitMode(tab.dataset.mode));
     });
 
-    $("uploadFolderInput").addEventListener("change", (e) => {
-      const files = Array.from(e.target.files || []);
-      $("uploadFolderStat").textContent = files.length ? `已选 ${files.length} 个文件` : "未选择文件夹";
-      if (files.length && !$("subEntryFileUpload").value) $("subEntryFileUpload").value = files[0].name;
+    $("openBrowseBtn").addEventListener("click", () => {
+      const picker = $("uploadFolderInput");
+      if (!("webkitdirectory" in picker)) return toast("此浏览器不支持文件夹选择，请改用 ZIP 上传。", true);
+      picker.click();
     });
-    $("uploadZipInput").addEventListener("change", (e) => {
-      const f = (e.target.files || [])[0];
-      $("uploadZipStat").textContent = f ? `${f.name} (${fmtBytes(f.size)})` : "未选择 ZIP";
+    $("openZipBtn").addEventListener("click", () => $("uploadZipInput").click());
+    $("uploadFolderInput").addEventListener("change", (e) => chooseUpload(e.target));
+    $("uploadZipInput").addEventListener("change", (e) => chooseUpload(e.target));
+    $("clearUploadBtn").addEventListener("click", () => setUpload(null));
+    $("modeUploadPane").addEventListener("input", () => {
+      if (uploadEntry()) $("uploadProblem").classList.add("hidden");
     });
     $("subTargetHost").addEventListener("change", () => { $("subPreferHost").checked = false; });
     ["subCores", "subRam", "subQueue", "subTargetHost", "subPreferHost", "subSolverMode", "subSolverVersion",
-      "subOperatorDir", "subEntryFilePath", "subEntryFileUpload", "subExtraArgs"].forEach((id) => {
+      "subOperatorDir", "subEntryFilePath", "subEntryFileUpload", "uploadEntrySelect", "subExtraArgs"].forEach((id) => {
       $(id).addEventListener("input", updateCliPreview);
       $(id).addEventListener("change", updateCliPreview);
     });
     $("confirmSubmitBtn").addEventListener("click", handleSubmitJob);
 
-    // Folder Browser
-    $("openBrowseBtn").addEventListener("click", () => {
+    // Only the direct-writeback mode browses paths on the Master.
+    $("openMasterBrowseBtn").addEventListener("click", () => {
       openModal("browseModal");
       loadBrowsePath($("subOperatorDir").value.trim() || "");
     });

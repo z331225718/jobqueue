@@ -13,7 +13,8 @@
   - 默认极简浅色工程工作台 + 一键切换深色模式，提供「调度总览」「计算节点集群」「命令行与令牌」「用户与权限」四大视图与滑出式 `bpeek` 实时终端/结果预览抽屉。
 - **操作机集中提交 & 结果自动写回**：
   - **操作机目录直连 (`server_path`)**：多用户只需登录操作机或 Web，仿真结束后结果文件（如 `.aedtresults`、`.s4p`、`.lis` 等）自动写回操作机原目录（`WRITTEN_BACK`）。
-  - **浏览器上传 & 远程 CLI (`bsub --wait` / `pull`)**：支持在另一台操作机打包提交、实时追踪日志并自动拉回结果。
+  - **本机上传**　新建任务默认使用此模式。点击「浏览目录」打开系统文件夹选择框，选中整个工程后核对入口主文件。多个同名工程按相对路径区分。点击提交才上传，完成后在任务详情下载结果 ZIP。文件超过 1000 个时请先压缩，再点「选择 ZIP」。需要自动写回时可切到「主控目录直连」。
+  - **远程 CLI**　使用 `bsub --wait` 或 `pull` 在操作机拉回结果。
 - **局域网零依赖算力节点 & 严格零残留**：
   - 计算节点 [worker/worker.py](worker/worker.py) **100% 基于 Python 标准库**（自动绕过系统 HTTP 代理直连局域网）。
   - 自动探测本机商业软件（Ansys AEDT `ansysedt.exe`、Sigrity `PowerSI.exe`、ADS `hpeesofsim.exe`、HSPICE `hspice.exe`），并对无软件测试环境提供 Prototype Mock 引擎。
@@ -95,6 +96,6 @@ cli\bkill.bat 1005
 
 ```powershell
 uv run pytest -v
-node --test tests/hfss-progress.test.js tests/job-resources.test.js
+node --test tests/hfss-progress.test.js tests/job-resources.test.js tests/project-upload.test.js
 ```
 测试覆盖：未登录拦截、注册/登录/密码修改、跨用户越权隔离、API Token 轮换与停用吊销、Ansys/Sigrity/ADS/HSPICE 四求解器调度回写、`bsub` CLI 闭环、`bkill` 取消与算力机零残留验证。
