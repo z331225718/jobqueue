@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import placement
+from . import placement, via_receipt
 from .config import DB_PATH, HEARTBEAT_TIMEOUT_SEC, QUEUE_PRIORITY, ensure_directories
 
 ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT", "RECONCILING")
@@ -154,6 +154,7 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_jobs_status_prio ON jobs(status, priority DESC, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_jobs_name_id ON jobs(job_name, job_id);
             CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs(job_id, id);
             CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, id);
             CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
@@ -926,20 +927,58 @@ def complete_job(
     cleanup_detail: str,
     scratch_path_cleaned: str = "",
     execution_id: str = "",
+    integer_exit_code: bool = True,
 ) -> dict[str, Any] | None:
-    now = time.time()
     with get_conn() as conn:
+        # Validate the submitted ZIP outside SQLite's write lock. A Worker
+        # already cleaned its scratch space before calling /complete. If its
+        # evidence is invalid, record a terminal failure and free the machine
+        # instead of rejecting the call and leaving an orphaned allocation.
+        proof = None
+        stamp = None
+        problem = ""
+        if final_status == "SUCCEEDED":
+            before = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if before and via_receipt.applies(before) and not integer_exit_code:
+                exit_code = None
+            if (before and via_receipt.applies(before) and not before["cancel_requested"]
+                    and before["status"] not in TERMINAL_STATUSES):
+                phase = _assert_attempt(before, execution_id, worker_id)
+                proof = (phase, before["result_zip_path"], before["returned_files_json"], before["return_status"])
+                stamp = via_receipt.archive_stamp(before["result_zip_path"])
+                problem = via_receipt.check_success(before, phase, exit_code)
+        now = time.time()
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
                 return None
-
-            _assert_attempt(row, execution_id, worker_id)
+            via = via_receipt.applies(row)
+            if (via and execution_id and row["execution_id"] == execution_id
+                    and row["assigned_worker_id"] == worker_id and row["status"] in TERMINAL_STATUSES
+                    and row["exit_code"] == exit_code
+                    and (row["status"] == final_status or (
+                        final_status == "SUCCEEDED" and row["status"] == "FAILED"
+                        and row["error_message"].startswith(via_receipt.INVALID)))):
+                # Lost HTTP response. Do not increment cleanup counters or
+                # require a retained ZIP after the operator acknowledged it.
+                conn.execute("COMMIT")
+                return _decode_job(row)
+            phase = _assert_attempt(row, execution_id, worker_id)
             effective_status = final_status
+            invalid_success = False
             if row["cancel_requested"]:
                 effective_status = "CANCELLED"
+            elif via and final_status == "SUCCEEDED":
+                if proof != (phase, row["result_zip_path"], row["returned_files_json"], row["return_status"]):
+                    problem = via_receipt.invalid("stage_out", "核验期间结果发布状态改变，请核对原作业")
+                elif not problem and (stamp is None or stamp != via_receipt.archive_stamp(row["result_zip_path"])):
+                    problem = via_receipt.invalid("archive", "核验期间 result.zip 已变化或丢失，请核对原作业")
+                if problem:
+                    invalid_success = True
+                    effective_status = "FAILED"
+                    error_message = problem
 
             conn.execute(
                 """
@@ -981,6 +1020,7 @@ def complete_job(
                 conn,
                 job_id,
                 effective_status,
+                error_message if invalid_success else
                 f"exit_code={exit_code}, cleanup_verified={cleanup_verified} ({cleanup_detail})",
             )
             updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -1077,6 +1117,7 @@ def list_jobs(
     status: str | None = None,
     solver: str | None = None,
     limit: int = 100,
+    job_name: str | None = None,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -1089,6 +1130,9 @@ def list_jobs(
     if solver and solver != "ALL":
         clauses.append("solver = ?")
         params.append(solver)
+    if job_name is not None:
+        clauses.append("job_name = ?")
+        params.append(job_name)
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(max(1, min(500, limit)))

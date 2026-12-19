@@ -11,6 +11,7 @@ import sqlite3
 import string
 import tempfile
 import time
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,10 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from worker.worker import validate_aedt_args
 
-from . import auth, bootstrap, db, demo_templates, placement, scheduler, storage
+from . import auth, bootstrap, db, demo_templates, placement, scheduler, storage, via_receipt
 from .config import (
     DEMO_ROOT,
     PORT,
@@ -165,6 +166,19 @@ class JobCompleteReq(BaseModel):
     cleanup_verified: bool = False
     cleanup_detail: str = ""
     scratch_path_cleaned: str = ""
+
+    _integer_exit_code: bool = True
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def preserve_exit_code_type(cls, data: Any, handler):
+        # Keep the legacy parser for ordinary jobs but remember whether a
+        # Workbench success actually came with a JSON integer, not false/"0".
+        result = handler(data)
+        if isinstance(data, dict):
+            code = data.get("exit_code")
+            result._integer_exit_code = type(code) is int and -(2**63) <= code < 2**63
+        return result
 
 
 class JobAckReturnReq(BaseModel):
@@ -802,9 +816,11 @@ def api_list_jobs(
     status: str | None = None,
     solver: str | None = None,
     limit: int = 100,
+    job_name: str | None = None,
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    return {"jobs": db.list_jobs(submit_user=submit_user, status=status, solver=solver, limit=limit)}
+    return {"jobs": db.list_jobs(submit_user=submit_user, status=status, solver=solver, limit=limit,
+                                 job_name=job_name)}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -920,7 +936,12 @@ async def api_upload_result(job_id: int, archive: UploadFile = File(...), execut
         with tmp_zip.open("wb") as f:
             while chunk := await archive.read(1024 * 1024):
                 f.write(chunk)
-        files_meta = await asyncio.to_thread(storage.list_zip_files, tmp_zip)
+        try:
+            files_meta = await asyncio.to_thread(storage.list_zip_files, tmp_zip)
+        except (zipfile.BadZipFile, ValueError, NotImplementedError) as exc:
+            if via_receipt.applies(job):
+                raise HTTPException(400, via_receipt.invalid("archive", "无法读取 result.zip 文件清单")) from exc
+            raise
         if not db.begin_result_writeback(job_id, execution_id):
             raise HTTPException(status_code=409, detail="Job no longer accepts results")
         tmp_zip.replace(result_zip)
@@ -956,6 +977,7 @@ def api_complete_job(job_id: int, req: JobCompleteReq, execution_id: str = "") -
         worker_id=req.worker_id,
         final_status=status_upper,
         exit_code=req.exit_code,
+        integer_exit_code=req._integer_exit_code,
         error_message=req.error_message,
         cleanup_verified=req.cleanup_verified,
         cleanup_detail=req.cleanup_detail,

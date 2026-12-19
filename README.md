@@ -71,6 +71,27 @@ uv run uvicorn server.main:app --host 0.0.0.0 --port 8000
 
 详见[调度策略、环境变量与验证范围](docs/hfss-scheduling.md)。
 
+### 5. HFSS 过孔工作台回执核验与主控升级
+
+与 HFSS 过孔优化工作台（2.1.9 及以上）联用时，请**先升级 JobQueue Master**，再派发新任务：
+
+- **主控升级与精确查询**：升级前请等待在途作业结束并备份数据库。重启主控会自动补齐索引（`idx_jobs_name_id`）及缺失列。新版 `GET /api/jobs` 支持 `job_name` 精确过滤后再 `limit`，供工作台丢回执时按唯一名称精准找单。历史上由旧版 Master 创建且未记录 `solver_version` 的旧作业行在升级后仍保持为空，主控不会按申请参数自动补填。
+- **工作台严格成功回执**：对于 `solver=ansys`、`submit_mode=upload` 且作业名匹配 `via-<32位小写十六进制>` 的工作台作业，主控在锁外核验暂存结果包后再原子提交终态。满足以下全部条件方可记为 `SUCCEEDED`：整数 `exit_code=0`、已完成 `STAGE_OUT` 且 `return_status=READY_FOR_DOWNLOAD`、暂存 `result.zip` 完整且路径与大小合规、`returned_files` 与压缩包逐文件一致、根目录含有效 `_jobqueue_run_summary.json`（作业号、求解器、执行引擎、状态、退出码匹配），以及至少一份非空且非 `_jobqueue_` 前缀的求解输出。普通作业与 Web 上传仍沿用既有协议。
+- **单案补导曲线与多案托管边界**：工作台单案作业允许在成功后从回传的原生结果补导曲线，因此主控不强制所有成功作业当场包含 `.s4p`；多案托管 `optimizer` 才要求结果中含唯一 `.s4p`。
+- **异常自动转失败并释放算力**：若上述核验未通过，主控拒绝将其标为 `SUCCEEDED`，直接转为终态 `FAILED`、立即释放算力节点核数与内存，并在作业错误信息与事件中写入固定错误码 `VIA_RECEIPT_INVALID[<字段>]`。同次执行（相同 `execution_id` 与 `worker_id`）因断线重报 `/complete` 时保持幂等，不重复累加 `cleaned_jobs_count`。
+
+| 错误码分类 | 含义 |
+| --- | --- |
+| `VIA_RECEIPT_INVALID[exit_code]` | 成功回执缺少整数退出码 `0`（含空值、布尔、字符串、浮点或非零） |
+| `VIA_RECEIPT_INVALID[stage_out]` | 未先完成 `STAGE_OUT` / `READY_FOR_DOWNLOAD`，或核验期间发布状态变更 |
+| `VIA_RECEIPT_INVALID[archive]` | `result.zip` 缺失、损坏、超限（16 GiB 压缩 / 64 GiB 解压）或核验期间变化 |
+| `VIA_RECEIPT_INVALID[returned_files]` | 文件清单与压缩包不一致，或含非法路径、重名、链接、加密及不支持压缩格式 |
+| `VIA_RECEIPT_INVALID[summary]` | 根目录缺少有效 `_jobqueue_run_summary.json`、超 1 MiB 或含重复 JSON 键 |
+| `VIA_RECEIPT_INVALID[job_id]` / `[solver]` / `[execution_engine]` / `[status]` / `[summary_exit_code]` | 运行摘要中的对应字段与作业记录或执行模式不符 |
+| `VIA_RECEIPT_INVALID[outputs]` | 除 `_jobqueue_*` 辅助文件外缺少任何非空求解输出 |
+
+---
+
 ## LSF 兼容命令行 (`cli/bsub.py`)
 
 可直接在页面 **「命令行与令牌」** 下载已预配置好个人 API Token 的 `cli_kit.zip`，或先登录一次：
@@ -98,4 +119,4 @@ cli\bkill.bat 1005
 uv run pytest -v
 node --test tests/hfss-progress.test.js tests/job-resources.test.js tests/project-upload.test.js
 ```
-测试覆盖：未登录拦截、注册/登录/密码修改、跨用户越权隔离、API Token 轮换与停用吊销、Ansys/Sigrity/ADS/HSPICE 四求解器调度回写、`bsub` CLI 闭环、`bkill` 取消与算力机零残留验证。
+测试覆盖：未登录拦截、注册/登录/密码修改、跨用户越权隔离、API Token 轮换与停用吊销、Ansys/Sigrity/ADS/HSPICE 四求解器调度回写、`bsub` CLI 闭环、`bkill` 取消、算力机零残留验证，以及工作台成功回执核验与 `job_name` 精确查单（`tests/test_completion_receipts.py`）。
