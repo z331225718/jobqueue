@@ -76,14 +76,17 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     monkeypatch.setattr(worker, "_INSTANCE_NAME", "JobQueue.test." + tmp_path.name)
     registration = {}
     heartbeats = []
+    idle = []
     running, updated = threading.Event(), threading.Event()
 
     def request(method, path, payload):
         if path.endswith("/register"):
             registration.update(payload)
         if path.endswith("/lease"):
-            return {"job": {"job_id": 1, "solver": "ansys", "entry_file": "demo.aedt"}}
-        if path.endswith("/heartbeat") and running.is_set():
+            return {"job": {"job_id": 1, "execution_id": "current", "solver": "ansys", "entry_file": "demo.aedt"}}
+        if path.endswith("/heartbeat") and not running.is_set():
+            idle.append(payload)
+        elif path.endswith("/heartbeat"):
             heartbeats.append(payload)
             if len(heartbeats) >= 2:
                 updated.set()
@@ -109,7 +112,9 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     assert registration["physical_cores"] == physical and registration["logical_cores"] == 16
     assert registration["cpu_usage_percent"] is None
     assert registration["free_ram_gb"] == 10 and f"v{worker.WORKER_VERSION}" in registration["tags"]
+    assert idle and all("job_id" not in sample and "execution_id" not in sample for sample in [registration, *idle])
     for sample in heartbeats:
+        assert sample["job_id"] == 1 and sample["execution_id"] == "current"
         assert sample["cpu_usage_percent"] == 75.0
         assert sample["total_ram_gb"] == 32 and sample["free_ram_gb"] == 6
 

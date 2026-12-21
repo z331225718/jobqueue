@@ -277,7 +277,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
             if detail.get("queue_reason"):
                 print(f"[{jid}] {detail['queue_reason']}")
             if st == "RECONCILING":
-                print(f"[{jid}] 节点失联，等待原执行恢复或管理员核实，仍保留资源。")
+                print(f"[{jid}] 作业心跳超时，远端可能仍在运行。保留资源，等待原执行回连或管理员核实。")
             last_status = st
 
         if st in ("SUCCEEDED", "FAILED", "CANCELLED"):

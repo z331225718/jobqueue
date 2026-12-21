@@ -22,8 +22,8 @@ def run_watchdog_sweep() -> dict[str, int]:
                 "UPDATE workers SET status='OFFLINE' WHERE status='ONLINE' AND last_heartbeat<?",
                 (now - HEARTBEAT_TIMEOUT_SEC,),
             ).rowcount
-            # v2.3 and later send job-specific heartbeats. A restarted idle
-            # Worker cannot prove the previous execution is alive by polling.
+            # Only execution-specific contact counts. An idle Worker may have
+            # restarted with the same ID while the previous job was running.
             lost = conn.execute(
                 """SELECT job_id, assigned_worker_host FROM jobs
                    WHERE status IN ('DISPATCHED','RUNNING','STAGE_OUT')
@@ -36,7 +36,7 @@ def run_watchdog_sweep() -> dict[str, int]:
                        WHERE job_id=?""", (now, job["job_id"])
                 )
                 log_job_event(conn, job["job_id"], "RECONCILING",
-                              f"{job['assigned_worker_host']} 失联，保留整机预留，等待原执行回连或管理员核实")
+                              f"{job['assigned_worker_host']} 上的作业心跳超时，仍保留整机资源，等待原执行回连或管理员核实")
     return {"marked_offline": offline, "reconciling": len(lost), "requeued": 0, "failed": 0}
 
 

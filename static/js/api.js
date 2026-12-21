@@ -96,8 +96,8 @@ const JQApi = (() => {
       const qs = sp.toString();
       return req(`/api/jobs${qs ? "?" + qs : ""}`);
     },
-    getJobDetail: (jobId) => req(`/api/jobs/${jobId}`),
-    getJobLogs: (jobId, afterId = 0) => req(`/api/jobs/${jobId}/logs?after_id=${afterId}`),
+    getJobDetail: (jobId) => req(`/api/jobs/${jobId}`, { signal: AbortSignal.timeout?.(6000) }),
+    getJobLogs: (jobId, afterId = 0) => req(`/api/jobs/${jobId}/logs?after_id=${afterId}`, { signal: AbortSignal.timeout?.(6000) }),
     cancelJob: (jobId) => req(`/api/jobs/${jobId}/cancel`, { method: "POST" }),
     resolveJob: (jobId, action, reconcileAt) =>
       req(`/api/jobs/${jobId}/resolve`, {

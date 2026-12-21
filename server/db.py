@@ -401,7 +401,8 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
             raise
 
 
-def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
+    """Update machine metrics and acknowledge only the execution explicitly reported."""
     now = time.time()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -410,6 +411,12 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
             if existing is None:
                 conn.execute("ROLLBACK")
                 return None
+            cancel_requested = False
+            if payload.get("job_id") and payload.get("execution_id"):
+                contact = _record_job_contact(conn, payload["job_id"], payload["execution_id"], worker_id)
+                if contact is None:
+                    raise DispatchConflict("作业已不存在")
+                cancel_requested = bool(contact[0]["cancel_requested"])
             new_status = "DRAINED" if existing["status"] == "DRAINED" else "ONLINE"
             cpu_at = existing["cpu_sample_at"]
             ram_at = existing["ram_sample_at"]
@@ -461,7 +468,7 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> dict[str
             )
             row = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
             conn.execute("COMMIT")
-            return _decode_worker(row)
+            return _decode_worker(row), cancel_requested
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -711,6 +718,21 @@ def _resume(conn: sqlite3.Connection, row: sqlite3.Row, phase: str) -> None:
     )
 
 
+def _record_job_contact(conn: sqlite3.Connection, job_id: int, execution_id: str,
+                        worker_id: str | None = None) -> tuple[sqlite3.Row, str] | None:
+    """Log batches and execution heartbeats share the same ownership and recovery checks."""
+    row = conn.execute(
+        """SELECT job_id, status, reconcile_from, execution_id, cancel_requested, assigned_worker_id,
+                  result_zip_path FROM jobs WHERE job_id = ?""",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    phase = _assert_attempt(row, execution_id, worker_id)
+    _resume(conn, row, phase)
+    return row, phase
+
+
 def input_for_execution(job_id: int, execution_id: str) -> str | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -811,16 +833,11 @@ def append_job_logs(job_id: int, lines: list[dict[str, Any]], execution_id: str 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                """SELECT job_id, status, reconcile_from, execution_id, cancel_requested, assigned_worker_id,
-                          result_zip_path FROM jobs WHERE job_id = ?""",
-                (job_id,),
-            ).fetchone()
-            if row is None:
+            contact = _record_job_contact(conn, job_id, execution_id)
+            if contact is None:
                 conn.execute("ROLLBACK")
                 return None
-            phase = _assert_attempt(row, execution_id)
-            _resume(conn, row, phase)
+            row, phase = contact
             if row["assigned_worker_id"]:
                 conn.execute(
                     """

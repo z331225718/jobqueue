@@ -47,7 +47,7 @@ from typing import Any, Iterator
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.5"
+WORKER_VERSION = "2.6"
 _INSTANCE_NAME = "JobQueue.ComputeWorker.v1"
 _PUBLICATION_WAIT_SEC = 600.0
 
@@ -1064,6 +1064,20 @@ def _run_prototype_mock_solver(
 # ---------------------------------------------------------------------------
 
 
+class _JobControl:
+    """One lease's identity and stop signals, shared by the two reporting threads."""
+
+    def __init__(self, job: dict[str, Any]) -> None:
+        self.job_id = int(job["job_id"])
+        self.execution_id = job.get("execution_id")
+        self.cancelled = threading.Event()
+        self.superseded = threading.Event()
+
+    def supersede(self) -> None:
+        self.superseded.set()
+        self.cancelled.set()
+
+
 class _JobDeferred(Exception):
     """Only a pre-start check may return an execution to the queue."""
 
@@ -1104,9 +1118,11 @@ def execute_job(
     scratch_root: Path,
     solvers: dict[str, Any],
     job: dict[str, Any],
+    control: _JobControl | None = None,
 ) -> None:
-    jid = int(job["job_id"])
-    execution_id = job.get("execution_id")
+    control = control or _JobControl(job)
+    jid = control.job_id
+    execution_id = control.execution_id
     suffix = "?" + urllib.parse.urlencode({"execution_id": execution_id}) if execution_id else ""
 
     def api(action: str) -> str:
@@ -1127,8 +1143,8 @@ def execute_job(
     log_lines_all: list[str] = []
     pending_logs: list[dict[str, Any]] = []
     log_lock = threading.Lock()
-    cancelled_flag = threading.Event()
-    superseded = threading.Event()
+    cancelled_flag = control.cancelled
+    superseded = control.superseded
     deferred: _JobDeferred | None = None
     staging = True
 
@@ -1156,8 +1172,7 @@ def execute_job(
                 cancelled_flag.set()
         except Exception as exc:
             if execution_id and isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
-                superseded.set()
-                cancelled_flag.set()
+                control.supersede()
                 return
             # A report line may only occur once. Retry recent telemetry on
             # reconnect, keeping memory bounded during a prolonged outage.
@@ -1689,18 +1704,29 @@ def _run_worker(args: argparse.Namespace) -> None:
             time.sleep(2.0)
 
     stop_hb = threading.Event()
+    active_job: _JobControl | None = None
 
     def heartbeat_daemon() -> None:
         """Continuously emit heartbeats even while a long multi-hour simulation is running."""
         while not stop_hb.wait(hb_interval):
+            # Keep the same snapshot through the response. A late reply for a
+            # completed job must never stop the next job on this machine.
+            current = active_job
             try:
-                client.json_request(
+                metrics = collect_metrics()
+                if current and current.execution_id:
+                    metrics.update(job_id=current.job_id, execution_id=current.execution_id)
+                reply = client.json_request(
                     "POST",
                     f"/api/workers/{worker_id}/heartbeat",
-                    collect_metrics(),
+                    metrics,
                 )
+                if current and current.execution_id and reply.get("cancel_requested"):
+                    current.cancelled.set()
             except urllib.error.HTTPError as he:
-                if he.code == 404:
+                if he.code == 409 and current and current.execution_id:
+                    current.supersede()
+                elif he.code == 404:
                     try:
                         register_now()
                     except Exception:
@@ -1733,7 +1759,11 @@ def _run_worker(args: argparse.Namespace) -> None:
             if job:
                 print(f"[JobQueue Worker] Leased Job #{job['job_id']} ({job['solver']} / {job['entry_file']})")
                 job["worker_core_limit"] = min(cpu_cores, job.get("worker_core_limit") or cpu_cores)
-                execute_job(client, worker_id, scratch_root, solvers, job)
+                active_job = _JobControl(job)
+                try:
+                    execute_job(client, worker_id, scratch_root, solvers, job, active_job)
+                finally:
+                    active_job = None
                 if args.once:
                     break
             else:

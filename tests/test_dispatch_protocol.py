@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 import zipfile
 
@@ -143,6 +144,71 @@ def test_disconnect_holds_machine_until_original_contact_or_confirmation(api, tm
     assert db.get_job(jid)["assigned_worker_id"] == "b"
 
 
+@pytest.mark.parametrize("phase", ["DISPATCHED", "RUNNING", "STAGE_OUT"])
+def test_execution_heartbeat_keeps_job_live_without_logs_and_restores_its_phase(api, tmp_path, phase):
+    machine(api, "a").raise_for_status()
+    jid = submit(api, tmp_path).json()["job"]["job_id"]
+    key = lease(api, "a")["execution_id"]
+    if phase != "DISPATCHED":
+        db.mark_job_started(jid, "a", key)
+    if phase == "STAGE_OUT":
+        assert db.begin_result_writeback(jid, key)
+    heartbeat = {"job_id": jid, "execution_id": key, "free_ram_gb": 42}
+    url = "/api/workers/a/heartbeat"
+    with db.get_conn() as conn:
+        conn.execute("UPDATE jobs SET contact_at=0 WHERE job_id=?", (jid,))
+    reply = api.post(url, json=heartbeat)
+    reply.raise_for_status()
+    assert key not in reply.text
+    scheduler.run_watchdog_sweep()
+    assert db.get_job(jid)["status"] == phase
+    assert not any(e["event"] == "RECONCILING" for e in db.get_job_events(jid))
+
+    lost = lose_contact(jid)
+    api.post(url, json=heartbeat).raise_for_status()
+    api.post(url, json=heartbeat).raise_for_status()
+    job = db.get_job(jid)
+    assert job["status"] == phase and job["contact_at"] >= lost
+    assert job["reconcile_from"] is None and job["reconcile_at"] is None
+    assert [e["event"] for e in db.get_job_events(jid)].count("RECONNECTED") == 1
+    assert db.list_workers()[0]["allocated_cores"] == 8
+    assert db.get_job_logs(jid) == []
+
+
+def test_idle_wrong_and_late_heartbeats_cannot_revive_an_execution(api, tmp_path):
+    machine(api, "a").raise_for_status()
+    machine(api, "b").raise_for_status()
+    jid = submit(api, tmp_path, target_host="a").json()["job"]["job_id"]
+    key = lease(api, "a")["execution_id"]
+    db.mark_job_started(jid, "a", key)
+    lost = lose_contact(jid)
+    before = db.get_job(jid)["contact_at"]
+    original = {"job_id": jid, "execution_id": key}
+    for worker, payload, expected in [
+        ("a", {}, 200), ("a", {"job_id": jid}, 200), ("a", {"execution_id": key}, 200),
+        ("a", {**original, "execution_id": ""}, 200), ("b", original, 409),
+        ("a", {**original, "execution_id": "stale"}, 409), ("a", {**original, "job_id": jid + 1}, 409),
+    ]:
+        assert api.post(f"/api/workers/{worker}/heartbeat", json=payload).status_code == expected
+        job = db.get_job(jid)
+        assert job["status"] == "RECONCILING" and job["contact_at"] == before
+    db.resolve_execution(jid, "requeue", lost, "admin")
+    with db.get_conn() as conn:
+        conn.execute("UPDATE jobs SET blocked_until=0 WHERE job_id=?", (jid,))
+    new_key = lease(api, "a")["execution_id"]
+    assert new_key != key
+    lose_contact(jid)
+    assert api.post("/api/workers/a/heartbeat", json=original).status_code == 409
+    assert db.get_job(jid)["status"] == "RECONCILING"
+    replacement = {**original, "execution_id": new_key}
+    api.post("/api/workers/a/heartbeat", json=replacement).raise_for_status()
+    assert db.get_job(jid)["status"] == "DISPATCHED"
+    api.post(f"/api/jobs/{jid}/complete", params={"execution_id": new_key},
+             json={"worker_id": "a", "status": "FAILED"}).raise_for_status()
+    assert api.post("/api/workers/a/heartbeat", json=replacement).status_code == 409
+    assert db.get_job(jid)["status"] == "FAILED"
+
+
 def test_jobs_need_complete_inputs_compatible_worker_and_live_samples(api, tmp_path):
     machine(api, "old", protocol=1)
     assert submit(api, tmp_path, extra_args="-MachineList list=localhost:-1:10:99%:0").status_code == 400
@@ -164,6 +230,38 @@ def test_jobs_need_complete_inputs_compatible_worker_and_live_samples(api, tmp_p
     assert lease(api, "current") is None
     api.post("/api/workers/current/heartbeat", json={"free_ram_gb":56})
     assert lease(api, "current")["job_id"] == jid
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_packaging_upload_does_not_block_other_job_heartbeats(api, tmp_path, monkeypatch, archive):
+    machine(api, "node").raise_for_status()
+    jid = submit(api, tmp_path).json()["job"]["job_id"]
+    key = lease(api, "node")["execution_id"]
+    db.mark_job_started(jid, "node", key)
+    packing, contacted = threading.Event(), threading.Event()
+    method = "sanitize_uploaded_zip_and_manifest" if archive else "pack_uploaded_files_to_zip"
+    pack = getattr(main.storage, method)
+
+    def slow_pack(*args):
+        packing.set()
+        assert contacted.wait(3), "Master blocked job contact during upload packaging"
+        return pack(*args)
+
+    monkeypatch.setattr(main.storage, method, slow_pack)
+    files = {"files": ("test.aedt", b"project")}
+    if archive:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("test.aedt", "project")
+        files = {"archive": ("test.zip", buf.getvalue())}
+    with ThreadPoolExecutor(1) as pool:
+        upload = pool.submit(api.post, "/api/jobs/submit_upload", files=files,
+                             data={"entry_file": "test.aedt", "solver": "ansys", "solver_mode": "mock"})
+        assert packing.wait(3)
+        api.post(f"/api/jobs/{jid}/logs", params={"execution_id": key}, json={"lines": []}).raise_for_status()
+        contacted.set()
+        result = upload.result()
+        assert result.is_success, result.text
 
 
 def test_web_folder_preserves_nested_entry_and_returns_download(api, tmp_path):

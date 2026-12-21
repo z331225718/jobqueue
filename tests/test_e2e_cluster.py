@@ -365,9 +365,19 @@ def test_bkill_cancellation_releases_resources_and_zero_residue(cluster_env):
     assert list(worker_scratch.iterdir()) == []
 
 
-def test_bkill_stops_silent_real_solver_and_child(cluster_env, tmp_path):
+@pytest.mark.parametrize("logs_unavailable", [False, True])
+def test_bkill_stops_silent_real_solver_and_child(cluster_env, tmp_path, monkeypatch, logs_unavailable):
     """Cancellation must not depend on stdout newlines or fresh solver logs."""
     client: httpx.Client = cluster_env["client"]
+    if logs_unavailable:
+        from fastapi import HTTPException
+        from server import db
+
+        def reject_logs(*args):
+            raise HTTPException(503, "Log storage temporarily unavailable")
+
+        monkeypatch.setattr(db, "append_job_logs", reject_logs)
+
     # Each process holds its own connection until killed. Closing the test end
     # also lets the scripts exit safely on assertion failure, without PID reuse.
     with socket.create_server(("127.0.0.1", 0)) as listener, ExitStack() as sockets:
@@ -408,6 +418,17 @@ with socket.create_connection(("127.0.0.1", {listener.getsockname()[1]}), timeou
         assert set(live) == {b"P", b"C"}
         # Both processes must stay alive while the worker flushes startup logs.
         assert not select.select(list(live.values()), [], [], 1.6)[0]
+        if logs_unavailable:
+            # Only the independent, execution-scoped heartbeat can advance contact_at.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                running = client.get(f"/api/jobs/{jid}").json()["job"]
+                if running["contact_at"] > running["started_at"]:
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail("No execution heartbeat while log delivery failed")
+            assert not db.get_job_logs(jid)
         assert client.get(f"/api/jobs/{jid}").json()["job"]["status"] == "RUNNING"
         assert client.post(f"/api/jobs/{jid}/cancel").is_success
         job = _wait_for_job(client, jid, timeout_s=8)

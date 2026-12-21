@@ -91,6 +91,8 @@ class WorkerRegisterReq(WorkerMetrics):
 
 
 class WorkerHeartbeatReq(WorkerMetrics):
+    job_id: int | None = Field(None, gt=0)
+    execution_id: str = ""
     total_ram_gb: float | None = Field(None, gt=0, allow_inf_nan=False)
     scratch_free_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
     ip_address: str | None = None
@@ -571,10 +573,11 @@ def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Reque
     payload = req.model_dump(exclude_unset=True)
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
-    worker = db.update_worker_heartbeat(worker_id, payload)
-    if worker is None:
+    result = db.update_worker_heartbeat(worker_id, payload)
+    if result is None:
         raise HTTPException(status_code=404, detail="Worker not registered; please re-register")
-    return {"worker": worker}
+    worker, cancel_requested = result
+    return {"worker": worker, "cancel_requested": cancel_requested}
 
 
 @app.post("/api/workers/{worker_id}/lease")
@@ -784,7 +787,8 @@ async def api_submit_upload(
                     if not chunk:
                         break
                     f.write(chunk)
-            manifest = storage.sanitize_uploaded_zip_and_manifest(raw_zip, input_zip)
+            # Keep the event loop available for other jobs' heartbeats during compression.
+            manifest = await asyncio.to_thread(storage.sanitize_uploaded_zip_and_manifest, raw_zip, input_zip)
             raw_zip.unlink(missing_ok=True)
         else:
             try:
@@ -796,7 +800,7 @@ async def api_submit_upload(
                 rel = rel_list[idx] if idx < len(rel_list) and rel_list[idx] else (up.filename or f"file_{idx}")
                 data = await up.read()
                 items.append((str(rel), data))
-            manifest = storage.pack_uploaded_files_to_zip(items, input_zip)
+            manifest = await asyncio.to_thread(storage.pack_uploaded_files_to_zip, items, input_zip)
         db.set_job_input_package(jid, str(input_zip), manifest)
     except Exception as exc:
         db.fail_input_package(jid, str(exc))

@@ -444,7 +444,7 @@
       canControl,
       canCancel: canControl && cancellable,
       pending,
-      warning: reconciling ? "节点失联，保留原预留，等待核实" : legacy ? "旧版 Worker 可能延迟响应" : "",
+      warning: reconciling ? "作业心跳超时，仍保留资源" : legacy ? "旧版 Worker 可能延迟响应" : "",
       badge: reconciling ? job.status : pending ? "CANCELLING" : job.status,
       label: reconciling ? (job.cancel_requested ? "待核实 · 已申请取消" : "待核实")
         : pending ? (job.cancel_requested ? "等待 Worker 停止" : "正在提交终止请求") : job.status,
@@ -972,11 +972,17 @@ bkill 1005`;
     const stageOut = job.reconcile_from === "STAGE_OUT";
     const canResolve = reconciling && state.user?.role === "admin" && Number.isFinite(job.reconcile_at);
     $("dispatchNotice").classList.toggle("hidden", !reconciling && job.status !== "QUEUED");
-    $("dispatchReason").textContent = reconciling
-      ? `与 ${job.assigned_worker_host || "执行节点"} 失去联系，资源仍保留。` +
-        (job.cancel_requested ? "取消请求待确认。" : "未确认原进程结束前不会重复派发。") +
-        (stageOut ? "原任务进入过结果回写，请核对工程文件。" : "")
-      : job.queue_reason || "等待调度";
+    if (reconciling) {
+      const worker = state.workers.find((w) => w.worker_id === job.assigned_worker_id);
+      const phase = { DISPATCHED: "已分发", RUNNING: "运行中", STAGE_OUT: "结果回写中" }[job.reconcile_from];
+      $("dispatchReason").textContent =
+        `作业心跳超时，上次联系 ${fmtTime(job.contact_at)}（${phase || "阶段未知"}）。` +
+        (worker?.last_heartbeat ? `${worker.hostname} 最近一次节点心跳 ${fmtTime(worker.last_heartbeat)}。` : "") +
+        (stageOut ? "已进入结果回写，请核对工程文件。" : "远端可能仍在运行，请勿重复提交。") +
+        (job.cancel_requested ? "取消请求待确认。" : "资源仍保留，原执行回连后自动恢复。");
+    } else {
+      $("dispatchReason").textContent = job.queue_reason || "等待调度";
+    }
     $("resolveActions").classList.toggle("hidden", !canResolve);
     $("resolveRetryBtn").classList.toggle("hidden", !canResolve || stageOut || job.cancel_requested);
     $("resolveEndBtn").textContent = job.cancel_requested ? "核实后标记已取消" : "核实后标记失败";
@@ -1097,6 +1103,32 @@ bkill 1005`;
     return status;
   }
 
+  async function refreshDrawerLogs(view, hasZip) {
+    if (view.loadingLogs) return;
+    view.loadingLogs = true;
+    try {
+      const job = view.job;
+      const logsRes = await JQApi.getJobLogs(job.job_id, view.lastId);
+      if (state.drawerView !== view) return;
+      const newLogs = logsRes.logs || [];
+      appendLogs(view, newLogs);
+      view.lastId = logsRes.last_id;
+      renderResources(view);
+      if (newLogs.some((l) => l.stream !== "resources") || !view.logs.length) renderLogs(view);
+      renderSolve(view);
+      if (newLogs.length === 1000) {
+        queueMicrotask(() => { if (state.drawerView === view) refreshDrawerLogs(view, hasZip); });
+      } else if (hasZip && view.ended && job.solver === "ansys" && !view.archiveRead && !view.progress.snapshot().detailed) {
+        view.archiveRead = true;
+        loadArchivedProgress(view);
+      }
+    } catch {
+      if (state.drawerView === view && !view.logs.length) $("drawerTerminal").textContent = "日志更新中断，正在重试";
+    } finally {
+      view.loadingLogs = false;
+    }
+  }
+
   async function refreshDrawer() {
     if (!state.drawerJobId || $("jobDrawer").classList.contains("hidden")) return;
     const jid = state.drawerJobId;
@@ -1104,12 +1136,10 @@ bkill 1005`;
     if (!view || view.loading) return;
     view.loading = true;
     try {
-      const [detailRes, logsRes] = await Promise.all([
-        JQApi.getJobDetail(jid),
-        JQApi.getJobLogs(jid, view.lastId),
-      ]);
+      const detailRes = await JQApi.getJobDetail(jid);
       if (state.drawerView !== view) return;
       const job = detailRes.job;
+      const previousStatus = view.job?.status;
       view.job = job;
       $("drawerJobIdTag").textContent = `#${job.job_id}`;
       $("drawerJobTitle").textContent = job.job_name;
@@ -1155,18 +1185,12 @@ bkill 1005`;
           : job.cleanup_detail || (job.error_message ? `Error: ${job.error_message}` : "-");
 
       view.ended = isTerminal;
-      const newLogs = logsRes.logs || [];
-      appendLogs(view, newLogs);
-      view.lastId = logsRes.last_id;
-      renderResources(view);
-      if (newLogs.some((l) => l.stream !== "resources") || !view.logs.length) renderLogs(view);
-      renderSolve(view);
-      if (newLogs.length === 1000) {
-        queueMicrotask(() => { if (state.drawerView === view) refreshDrawer(); });
-      } else if (hasZip && isTerminal && job.solver === "ansys" && !view.archiveRead && !view.progress.snapshot().detailed) {
-        view.archiveRead = true;
-        loadArchivedProgress(view);
+      if (previousStatus !== job.status) {
+        renderResources(view);
+        renderSolve(view);
       }
+      // A delayed log page must not hold up the next status poll.
+      refreshDrawerLogs(view, hasZip);
 
       const files = job.returned_files || [];
       $("drawerFiles").classList.toggle("hidden", !hasZip);
