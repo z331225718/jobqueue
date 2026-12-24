@@ -79,7 +79,7 @@ def test_discover_always_reports_version_field(tmp_path):
 
 @pytest.mark.parametrize("args", [
     '-MachineList "list=x"', 'model:Nominal -local', "-Auto", "-REMOTE", "/Distributed",
-    '"-BatchOptions" test', "'-runscript'", '-logfile=other.log', "numcores=24",
+    '"-BatchOptions" test', "'-runscript'", '-logfile=other.log', "numcores=24", "TempDirectory=C:/tmp",
 ])
 def test_reject_resource_overrides(args):
     with pytest.raises(ValueError):
@@ -148,6 +148,7 @@ class FakeMaster:
 
 @pytest.fixture()
 def master(monkeypatch):
+    monkeypatch.setattr(worker, "system_volume", lambda _: False)
     monkeypatch.setattr(worker, "get_ram_gb", lambda: (95.56, 55))
     monkeypatch.setattr(worker, "get_cpu_counts", lambda: (8, 16))
     monkeypatch.setattr(worker, "get_disk_free_gb", lambda _: 8.0)
@@ -161,6 +162,10 @@ def test_solver_receives_requested_resources(master, tmp_path, monkeypatch, core
     calls = []
 
     def simulate(args, **kwargs):
+        temp = Path(kwargs["env"]["TMP"])
+        assert temp == Path(kwargs["cwd"]).parent / "tmp" and temp.is_dir()
+        assert kwargs["env"]["TEMP"] == kwargs["env"]["TMPDIR"] == str(temp)
+        assert args[args.index("-BatchOptions") + 1] == f"TempDirectory='{temp.as_posix()}'"
         calls.append(args)
         return actual([sys.executable, "-c", "pass"], **kwargs)
 
@@ -190,6 +195,7 @@ def test_resource_loss_during_staging_releases_without_launch(master, tmp_path, 
     assert "input.zip" in actions and actions[-1] == "release"
     assert not {"started", "complete", "result"}.intersection(actions)
     assert master.payload["release"]["reason"]
+    assert master.payload["release"]["scratch_root"] == str(tmp_path)
 
 
 @pytest.mark.parametrize("at", ["logs", "input.zip", "started"])
@@ -199,6 +205,28 @@ def test_fenced_execution_does_not_start_or_retry(master, tmp_path, monkeypatch,
     actions = master.run(tmp_path)
     assert actions.count(at) == 1
     assert not {"result", "release", "complete"}.intersection(actions)
+
+
+@pytest.mark.parametrize("system", [True, None])
+def test_real_aedt_never_stages_on_system_or_unverified_volume(master, tmp_path, monkeypatch, system):
+    monkeypatch.setattr(worker, "system_volume", lambda _: system)
+    actions = master.run(tmp_path)
+    assert not {"started", "input.zip", "result"}.intersection(actions)
+    assert "非系统盘" in master.payload["complete"]["error_message"]
+
+
+def test_aedt_checks_the_actual_tmp_again_before_launch(master, tmp_path, monkeypatch):
+    checked = []
+    def volume(path):
+        if path.name == "tmp":
+            checked.append(path)
+        return len(checked) >= 2
+
+    monkeypatch.setattr(worker, "system_volume", volume)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    actions = master.run(tmp_path)
+    assert "input.zip" in actions and "started" not in actions
+    assert checked[0] == checked[1] and "临时目录" in master.payload["complete"]["error_message"]
 
 
 def test_auto_ansys_never_silently_falls_back_to_mock(master, tmp_path, monkeypatch):

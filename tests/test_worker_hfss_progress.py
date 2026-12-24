@@ -190,7 +190,8 @@ def test_hfss_locked_input_and_oversized_lines_do_not_create_events(tmp_path, mo
     assert events == [("hfss:design/DV1_S2_V3", "[HFSS profile] Name='Adaptive Pass 1'")]
 
 
-def test_hfss_job_flushes_report_written_on_exit(tmp_path):
+def test_hfss_job_flushes_report_written_on_exit(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "system_volume", lambda _: False)
     fake = tmp_path / ("ansysedt.cmd" if os.name == "nt" else "ansysedt")
     if os.name == "nt":
         fake.write_text(f'@echo off\n@"{sys.executable}" report.py\n')

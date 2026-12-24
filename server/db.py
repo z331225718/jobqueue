@@ -216,6 +216,8 @@ def init_db() -> None:
             ("poll_at", "REAL"),
             ("busy_since", "REAL"),
             ("protocol", "INTEGER NOT NULL DEFAULT 1"),
+            ("scratch_roots_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("disk_volumes_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE workers ADD COLUMN {name} {sql_type}")
@@ -232,6 +234,9 @@ def init_db() -> None:
             ("writeback_user_id", "INTEGER"),
             ("input_total_bytes", "INTEGER"),
             ("result_count", "INTEGER"),
+            ("master_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("worker_root", "TEXT NOT NULL DEFAULT ''"),
+            ("work_dir", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {sql_type}")
@@ -260,6 +265,8 @@ def _decode_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     d = dict(row)
     d["solvers"] = json.loads(d.pop("solvers_json") or "{}")
+    d["scratch_roots"] = json.loads(d.pop("scratch_roots_json") or "{}")
+    d["disk_volumes"] = json.loads(d.pop("disk_volumes_json") or "[]")
     d["tags"] = json.loads(d.pop("tags_json") or "[]")
     cutoff = time.time() - HEARTBEAT_TIMEOUT_SEC
     offline = d["status"] == "OFFLINE"
@@ -282,8 +289,14 @@ def _decode_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
         max(0, round(d["free_ram_gb"] - d["ram_reserve_gb"], 3))
         if d["status"] == "ONLINE" and not d["allocated_cores"] else 0
     )
-    if (d["disk_sample_at"] or 0) < cutoff:
+    if offline or (d["disk_sample_at"] or 0) < cutoff:
+        d["disk_volumes"] = []
         d["scratch_free_gb"] = 0.0
+        d["scratch_roots"] = {root: 0.0 for root in d["scratch_roots"]}
+    if not d["allocated_cores"]:
+        for volume in d["disk_volumes"]:
+            volume["active"] = False
+    d["ansys_tmp_roots"] = sorted(placement.data_roots(d, aedt=True))
     d["available_cores"] = None
     if d["status"] == "DRAINED":
         d["available_cores"] = 0
@@ -419,8 +432,11 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
             conn.execute(
-                "UPDATE workers SET protocol=?, poll_at=NULL, disk_sample_at=?, busy_since=? WHERE worker_id=?",
-                (payload.get("protocol", 1), now if "scratch_free_gb" in payload else None,
+                """UPDATE workers SET protocol=?, scratch_roots_json=?, disk_volumes_json=?, poll_at=NULL,
+                   disk_sample_at=?, busy_since=? WHERE worker_id=?""",
+                (payload.get("protocol", 1), json.dumps(payload.get("scratch_roots") or {}, ensure_ascii=False),
+                 json.dumps(payload.get("disk_volumes") or [], ensure_ascii=False),
+                 now if "scratch_free_gb" in payload else None,
                  now if (payload.get("cpu_usage_percent") or 0) >= 90 else None, wid),
             )
             recompute_worker_allocations(conn, wid)
@@ -475,6 +491,8 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any], *,
                     total_ram_gb = COALESCE(?, total_ram_gb),
                     free_ram_gb = COALESCE(?, free_ram_gb),
                     scratch_free_gb = COALESCE(?, scratch_free_gb),
+                    scratch_roots_json = COALESCE(?, scratch_roots_json),
+                    disk_volumes_json = COALESCE(?, disk_volumes_json),
                     disk_sample_at = ?, busy_since = ?,
                     ip_address = COALESCE(?, ip_address),
                     solvers_json = ?,
@@ -489,6 +507,8 @@ def update_worker_heartbeat(worker_id: str, payload: dict[str, Any], *,
                     payload.get("total_ram_gb"),
                     payload.get("free_ram_gb"),
                     payload.get("scratch_free_gb"),
+                    json.dumps(payload["scratch_roots"], ensure_ascii=False) if "scratch_roots" in payload else None,
+                    json.dumps(payload["disk_volumes"], ensure_ascii=False) if "disk_volumes" in payload else None,
                     now if payload.get("scratch_free_gb") is not None else existing["disk_sample_at"],
                     busy_since,
                     payload.get("ip_address"),
@@ -572,6 +592,9 @@ def create_job(
     preferred_host: str = "",
     solver_version: str = "",
     writeback_user_id: int | None = None,
+    master_dir: str = "",
+    worker_root: str = "",
+    work_dir: str = "",
 ) -> dict[str, Any]:
     now = time.time()
     prio = QUEUE_PRIORITY.get(queue, 50)
@@ -597,8 +620,9 @@ def create_job(
                     job_name, submit_user, operator_host, operator_dir, submit_mode,
                     queue, priority, solver, solver_mode, entry_file, extra_args,
                     req_cores, req_ram_gb, target_host, return_mode, timeout_sec,
-                    status, return_status, created_at, preferred_host, solver_version, writeback_user_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?, ?, ?, ?)
+                    status, return_status, created_at, preferred_host, solver_version, writeback_user_id,
+                    master_dir, worker_root, work_dir
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_name,
@@ -621,6 +645,9 @@ def create_job(
                     preferred_host.strip(),
                     solver_version.strip(),
                     writeback_user_id,
+                    master_dir,
+                    worker_root,
+                    work_dir,
                 ),
             )
             job_id = int(cur.lastrowid)
@@ -800,6 +827,20 @@ def input_for_execution(job_id: int, execution_id: str, *, worker_id: str) -> st
         return row["input_zip_path"]
 
 
+def result_for_execution(job_id: int, execution_id: str, *, worker_id: str) -> dict[str, Any] | None:
+    """Only the metadata used to authorize and publish a result, without the full input manifest."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT job_id, status, reconcile_from, execution_id, assigned_worker_id, cancel_requested,
+                      master_dir, job_name, submit_user, submit_mode, operator_dir, writeback_user_id, solver
+               FROM jobs WHERE job_id=?""", (job_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        _assert_attempt(row, execution_id, worker_id)
+        return dict(row)
+
+
 def mark_job_started(job_id: int, worker_id: str, execution_id: str = "", *,
                      allow_custom: bool = False) -> dict[str, Any] | None:
     with get_conn() as conn:
@@ -836,7 +877,8 @@ def _requeue(conn: sqlite3.Connection, row: sqlite3.Row, reason: str, retry: boo
 
 
 def release_before_start(job_id: int, execution_id: str, worker_id: str, reason: str,
-                         free_ram_gb: float | None, scratch_free_gb: float | None) -> dict[str, Any] | None:
+                         free_ram_gb: float | None, scratch_free_gb: float | None,
+                         scratch_root: str = "") -> dict[str, Any] | None:
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         with conn:
@@ -846,11 +888,34 @@ def release_before_start(job_id: int, execution_id: str, worker_id: str, reason:
             if not execution_id or _assert_attempt(row, execution_id, worker_id) != "DISPATCHED":
                 raise DispatchConflict("仅允许启动前复检退回")
             now = time.time()
+            # A preflight check samples only the attempted drive. Other drives
+            # keep their last values and original heartbeat expiry.
+            node = conn.execute(
+                "SELECT scratch_roots_json, disk_volumes_json, disk_sample_at FROM workers WHERE worker_id=?", (worker_id,),
+            ).fetchone()
+            roots = json.loads(node["scratch_roots_json"]) if node else {}
+            sampled_at = now if scratch_free_gb is not None else None
+            if roots:
+                selected = row["worker_root"] or scratch_root
+                if selected in roots and scratch_free_gb is not None:
+                    roots[selected] = scratch_free_gb
+                    volumes = json.loads(node["disk_volumes_json"])
+                    for volume in volumes:
+                        if selected in volume["roots"]:
+                            volume["free_gb"] = min(volume["total_gb"], scratch_free_gb)
+                            for path in volume["roots"]:
+                                if path in roots:
+                                    roots[path] = scratch_free_gb
+                    conn.execute("UPDATE workers SET disk_volumes_json=? WHERE worker_id=?",
+                                 (json.dumps(volumes, ensure_ascii=False), worker_id))
+                scratch_free_gb = max(roots.values())
+                sampled_at = node["disk_sample_at"]
             conn.execute(
                 """UPDATE workers SET free_ram_gb=COALESCE(?,free_ram_gb), ram_sample_at=?,
-                   scratch_free_gb=COALESCE(?,scratch_free_gb), disk_sample_at=? WHERE worker_id=?""",
-                (free_ram_gb, now if free_ram_gb is not None else None,
-                 scratch_free_gb, now if scratch_free_gb is not None else None, worker_id),
+                   scratch_roots_json=?, scratch_free_gb=COALESCE(?,scratch_free_gb),
+                   disk_sample_at=? WHERE worker_id=?""",
+                (free_ram_gb, now if free_ram_gb is not None else None, json.dumps(roots, ensure_ascii=False),
+                 scratch_free_gb, sampled_at, worker_id),
             )
             if row["cancel_requested"]:
                 conn.execute(
@@ -1232,6 +1297,7 @@ def get_job(job_id: int) -> dict[str, Any] | None:
 # Older jobs without a cached total still need their manifest for placement.
 _SUMMARY_COLUMNS = """
     job_id, job_name, submit_user, operator_host, operator_dir, submit_mode, queue, priority,
+    master_dir, worker_root, work_dir,
     solver, solver_mode, solver_version, entry_file, req_cores, req_ram_gb, target_host, preferred_host,
     return_mode, timeout_sec, status, return_status, assigned_worker_id, assigned_worker_host,
     exit_code, error_message, cleanup_verified, cleanup_detail, cancel_requested, retry_count,

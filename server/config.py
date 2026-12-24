@@ -16,7 +16,7 @@ STATIC_DIR = BASE_DIR / "static"
 WORKER_SCRIPT_PATH = BASE_DIR / "worker" / "worker.py"
 CLI_SCRIPT_PATH = BASE_DIR / "cli" / "bsub.py"
 
-HOST = os.environ.get("JOBQUEUE_HOST", "127.0.0.1")
+HOST = os.environ.get("JOBQUEUE_HOST", "0.0.0.0")
 PORT = int(os.environ.get("JOBQUEUE_PORT", "8000"))
 
 HEARTBEAT_TIMEOUT_SEC = float(os.environ.get("JOBQUEUE_HEARTBEAT_TIMEOUT", "18"))

@@ -1,8 +1,7 @@
-"""Start a single Master on loopback or a TLS-protected LAN listener."""
+"""Start one LAN Master with optional TLS."""
 
 import asyncio
 import getpass
-import ipaddress
 import os
 import sqlite3
 import sys
@@ -15,18 +14,11 @@ from . import auth, config
 
 
 def tls_options(host: str) -> dict[str, str]:
-    try:
-        local = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = host.lower() == "localhost"
     cert, key = (os.getenv(name, "").strip() for name in ("JOBQUEUE_TLS_CERTFILE", "JOBQUEUE_TLS_KEYFILE"))
-    if not (cert or key) and local:
+    if not (cert or key):
         return {}
     if not (cert and key and Path(cert).is_file() and Path(key).is_file()):
-        raise SystemExit(
-            "局域网监听需要有效的 JOBQUEUE_TLS_CERTFILE 和 JOBQUEUE_TLS_KEYFILE。"
-            "如使用本机 HTTPS 反向代理，请改为监听 127.0.0.1。"
-        )
+        raise SystemExit(f"{host} 的 HTTPS 配置不完整，请同时提供有效的证书和私钥，或清空两项配置使用 HTTP。")
     return {"ssl_certfile": cert, "ssl_keyfile": key}
 
 
@@ -52,6 +44,8 @@ def run_server(server: uvicorn.Server) -> None:
 
 def main() -> None:
     tls = tls_options(config.HOST)
+    if not tls and config.HOST not in ("127.0.0.1", "::1", "localhost"):
+        print("当前使用 HTTP，登录信息和工程文件以明文传输，请仅在可信组内网络使用。", flush=True)
     if not os.getenv("JOBQUEUE_ADMIN_PASS") and sys.stdin and sys.stdin.isatty() and _empty_installation():
         password = getpass.getpass("首次启动，请设置管理员密码（至少 12 位）> ")
         error = auth.new_password_error(password)

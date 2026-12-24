@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import config, db, storage
+from . import config, db, storage, workspaces
 
 
 def project_root() -> Path:
@@ -30,7 +30,7 @@ def personal_directory(user: dict[str, Any], *, create: bool = False) -> Path:
 def _reject_internal(path: Path) -> None:
     # A project must never contain the database, staged ZIPs, or the application
     # itself. The built-in demo library lives inside the installation tree.
-    for protected in (config.DATA_DIR, config.STAGING_DIR, config.DB_PATH):
+    for protected in (config.DATA_DIR, config.STAGING_DIR, config.DB_PATH, *workspaces.roots()):
         if path.is_relative_to(protected) or protected.is_relative_to(path):
             raise PermissionError("不能将主控数据或暂存区用作工程目录")
     if config.BASE_DIR.is_relative_to(path) or (

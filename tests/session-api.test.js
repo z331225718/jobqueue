@@ -42,6 +42,17 @@ test("session discovery precedes scoped browser reads, writes and logout", async
   assert.equal(result.searchParams.get("session_context"), "browser-session");
 });
 
+test("selected Master storage is encoded before multipart upload", async () => {
+  const api = client(async (url, options) => {
+    assert.equal(url, "/api/jobs/submit_upload?master_root=F%3A%5Cjob%20%26%20data");
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers.get("X-JQ-Session-Context"), "alice");
+    return Response.json({});
+  });
+  api.setSessionContext("alice");
+  await api.submitUpload(new FormData(), "F:\\job & data");
+});
+
 test("responses from a replaced session cannot return data or invalidate the new session", async () => {
   for (const response of [Response.json({ jobs: [{ job_id: 42 }] }), Response.json({}, { status: 401 })]) {
     let finish, signal;

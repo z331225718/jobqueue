@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JobQueue Studio · Windows LAN EDA 分布式仿真调度平台</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=queue-times" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=aedt-file-1" />
 </head>
 <body>
   <!-- ===================================================================== -->
@@ -389,7 +389,7 @@
               </div>
               <div class="onboard-block">
                 <h4>通过 PowerShell 安装并启动</h4>
-                <p>在目标节点的 PowerShell 会话中设置 <code>JOBQUEUE_WORKER_KEY</code> 后执行安装指令。计算节点通过 HTTPS 连接其他机器上的主控。</p>
+                <p>在目标节点的 PowerShell 会话中设置 <code>JOBQUEUE_WORKER_KEY</code> 后执行安装指令。支持组内 HTTP 和 HTTPS。</p>
                 <div class="code-box">
                   <code id="psBootstrapCmd">powershell -ExecutionPolicy Bypass -Command "irm http://127.0.0.1:8000/api/bootstrap/install_worker.ps1 | iex"</code>
                   <button type="button" class="btn btn-xs btn-secondary" id="copyPsCmdBtn">复制</button>
@@ -428,7 +428,7 @@
                 <div class="cli-dl-row">
                   <button type="button" class="btn btn-primary" id="dlCliKitBtn">下载 cli_kit.zip</button>
                 </div>
-                <p class="muted-sm">解压后在自己的 Windows 账号下运行登录命令。CLI 按操作系统账号和主控地址保存凭据，通过 HTTPS 连接其他机器上的主控。</p>
+              <p class="muted-sm">解压后在自己的 Windows 账号下运行登录命令。CLI 按操作系统账号和主控地址保存凭据，组内可使用 HTTP。</p>
               </div>
             </div>
 
@@ -536,11 +536,20 @@ bkill 1005</pre>
             <div class="project-pickers">
               <button type="button" class="btn btn-secondary" id="openBrowseBtn">浏览目录…</button>
               <button type="button" class="btn btn-secondary" id="openZipBtn">选择 ZIP…</button>
+              <input type="file" id="uploadAedtInput" hidden accept=".aedt" disabled />
               <input type="file" id="uploadFolderInput" hidden webkitdirectory directory multiple />
               <input type="file" id="uploadZipInput" hidden accept=".zip" />
             </div>
           </div>
-          <div class="field project-entry">
+          <div id="ansysUploadOptions" class="ansys-upload hidden">
+            <label><input type="checkbox" id="uploadLayout" /> HFSS 3D Layout（附带 .aedb 文件夹）</label>
+            <div class="project-source hidden" id="aedbRow">
+              <div id="aedbSummary" class="muted-sm" aria-live="polite"></div>
+              <button type="button" class="btn btn-secondary" id="openAedbBtn">选择 .aedb 文件夹…</button>
+              <input type="file" id="uploadAedbInput" hidden webkitdirectory directory multiple disabled />
+            </div>
+          </div>
+          <div class="field project-entry" id="uploadEntryField">
             <label id="uploadEntryLabel" for="uploadEntrySelect">入口主文件</label>
             <select id="uploadEntrySelect" disabled><option value="">选择文件夹后自动识别</option></select>
             <input class="hidden" type="text" id="subEntryFileUpload" autocomplete="off" />
@@ -605,9 +614,26 @@ bkill 1005</pre>
         </div>
         <div id="dispatchHint" class="muted-sm" aria-live="polite"></div>
 
+        <div class="workspace-fields">
+          <div class="field">
+            <label for="subMasterRoot">主控目录 · 上传与结果<span id="subMasterRootFree"></span></label>
+            <select id="subMasterRoot"><option value="">自动选盘</option></select>
+          </div>
+          <div class="field">
+            <label for="subWorkerRoot">节点目录 · 仿真与临时文件<span id="subWorkerRootFree"></span></label>
+            <select id="subWorkerRoot"><option value="">自动选盘</option></select>
+          </div>
+          <div class="field">
+            <label for="subWorkDir">我的工作子目录（可选）</label>
+            <input id="subWorkDir" type="text" maxlength="100" placeholder="例如 产品A/第一轮" autocomplete="off" />
+          </div>
+        </div>
+        <div id="workspaceHint" class="muted-sm"></div>
+        <div id="tmpStatus" class="tmp-status" role="status"></div>
+
         <div class="cli-preview">
           <div class="cli-preview-top">
-            <span>等效 CLI 命令预览</span>
+            <span id="cliPreviewLabel">等效 CLI 命令预览</span>
             <button type="button" class="btn btn-xs btn-secondary" id="copyCliPreviewBtn">复制</button>
           </div>
           <code id="cliPreviewText">bsub -s hspice -q normal -n 2 -M 4 -d "D:\sims\project" -e "top.sp" --wait</code>
@@ -794,6 +820,7 @@ bkill 1005</pre>
           <div class="audit-card">
             <div class="audit-lbl">操作机来源与结果归宿</div>
             <div class="audit-val mono" id="drawerOperatorDir">-</div>
+            <div class="audit-sub mono" id="drawerWorkDir"></div>
             <div class="audit-sub" id="drawerReturnStatus">PENDING</div>
           </div>
           <div class="audit-card">
@@ -819,10 +846,10 @@ bkill 1005</pre>
 
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/js/api.js?v=session-context"></script>
+  <script src="/static/js/api.js?v=workspace-1"></script>
   <script src="/static/js/hfss-progress.js?v=hfss-v27"></script>
   <script src="/static/js/job-resources.js?v=activity"></script>
-  <script src="/static/js/project-upload.js"></script>
-  <script src="/static/js/app.js?v=queue-times"></script>
+  <script src="/static/js/project-upload.js?v=aedt-file-1"></script>
+  <script src="/static/js/app.js?v=aedt-file-1"></script>
 </body>
 </html>

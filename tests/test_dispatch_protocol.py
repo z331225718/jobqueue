@@ -39,6 +39,9 @@ def machine(api, wid, total=64, free=56, protocol=2, hostname=None):
     return api.post("/api/workers/register", headers=worker_headers(wid), json={
         "worker_id": wid, "hostname": hostname or wid, "cpu_cores": 32, "physical_cores": 8,
         "total_ram_gb": total, "free_ram_gb": free, "cpu_usage_percent": 10, "protocol": protocol,
+        "scratch_roots": {r"D:\scratch": 60},
+        "disk_volumes": [{"drive": "D:", "total_gb": 100, "free_gb": 60,
+                          "is_system": False, "roots": [r"D:\scratch"]}],
         "scratch_free_gb": 60, "solvers": {"ansys": {"installed": True, "version": "2026.1"}},
     })
 
@@ -270,6 +273,23 @@ def test_packaging_upload_does_not_block_other_job_heartbeats(api, tmp_path, mon
         contacted.set()
         result = upload.result()
         assert result.is_success, result.text
+
+
+@pytest.mark.parametrize("layout", [False, True])
+def test_web_aedt_and_optional_database_are_staged_side_by_side(api, tmp_path, layout):
+    entry = "板卡 A.AEDT"
+    project = {entry: b"selected"}
+    if layout:
+        project.update({"板卡 A.aedb/edb.def": b"definition", "板卡 A.aedb/模型/data.bin": b"cells"})
+    response = api.post("/api/jobs/submit_upload", data={
+        "submit_mode": "web_upload", "solver": "ansys", "solver_mode": "mock",
+        "entry_file": entry, "relative_paths": json.dumps(list(project), ensure_ascii=False),
+    }, files=[("files", (Path(path).name, data)) for path, data in project.items()])
+    assert response.is_success, response.text
+    job = response.json()["job"]
+    assert job["entry_file"] == entry
+    with zipfile.ZipFile(tmp_path / "staging" / str(job["job_id"]) / "input.zip") as staged:
+        assert {path: staged.read(path) for path in staged.namelist()} == project
 
 
 def test_web_folder_preserves_nested_entry_and_returns_download(api, tmp_path):

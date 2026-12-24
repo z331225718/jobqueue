@@ -34,6 +34,8 @@ def worker(name="one", **changes):
         "worker_id": name, "hostname": name, "protocol": 2, "status": "ONLINE",
         "cpu_usage_percent": 12, "cpu_cores": 16, "physical_cores": 8, "logical_cores": 16,
         "total_ram_gb": 64, "free_ram_gb": 58, "scratch_free_gb": 100,
+        "scratch_roots": {r"D:\scratch": changes.get("scratch_free_gb", 100)},
+        "disk_volumes": [{"drive": "D:", "is_system": False, "roots": [r"D:\scratch"]}],
         "last_heartbeat": NOW, "poll_at": NOW, "cpu_sample_at": NOW, "ram_sample_at": NOW,
         "solvers": {"ansys": {"installed": True, "exe": r"C:\Ansys Inc\v261\AnsysEM\ansysedt.exe"}},
         **changes,

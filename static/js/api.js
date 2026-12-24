@@ -177,8 +177,8 @@ const JQApi = (() => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }),
-    submitUpload: (formData) =>
-      req("/api/jobs/submit_upload", {
+    submitUpload: (formData, masterRoot = "") =>
+      req("/api/jobs/submit_upload" + (masterRoot ? "?master_root=" + encodeURIComponent(masterRoot) : ""), {
         method: "POST",
         body: formData,
       }),

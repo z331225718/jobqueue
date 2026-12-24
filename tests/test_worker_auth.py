@@ -2,6 +2,7 @@
 
 import io
 import json
+from pathlib import Path
 import zipfile
 
 import pytest
@@ -254,10 +255,10 @@ def test_public_worker_downloads_never_include_provisioned_secrets(api):
 
 
 @pytest.mark.parametrize("url", [
-    "http://master.example:8000", "http://192.0.2.5:8000", "http://[2001:db8::1]:8000",
-    "http://localhost.example", "http://127.0.0.1@master.example", "ftp://127.0.0.1",
+    "http://master.example:0", "http://master/?auth=foo", "http://master/#fragment",
+    "http://local host.example", "http://127.0.0.1@master.example", "ftp://127.0.0.1",
 ])
-def test_worker_rejects_plaintext_remote_master_before_building_transport(url, monkeypatch):
+def test_worker_rejects_invalid_master_before_building_transport(url, monkeypatch):
     monkeypatch.setattr(worker.urllib.request, "build_opener", lambda *args: pytest.fail("Transport created"))
     with pytest.raises(ValueError, match="HTTPS"):
         worker.MasterClient(url, worker_id="node-a", worker_key=worker_key("node-a"))
@@ -265,11 +266,14 @@ def test_worker_rejects_plaintext_remote_master_before_building_transport(url, m
 
 @pytest.mark.parametrize(("url", "expected"), [
     ("https://master.example:8000/", "https://master.example:8000"),
+    ("http://master.example:8000/", "http://master.example:8000"),
+    ("http://192.0.2.5:8000", "http://192.0.2.5:8000"),
+    ("http://[2001:db8::1]:8000", "http://[2001:db8::1]:8000"),
     ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
     ("http://localhost:8000", "http://127.0.0.1:8000"),
     ("http://[::1]:8000", "http://[::1]:8000"),
 ])
-def test_worker_allows_https_and_loopback(url, expected):
+def test_worker_allows_https_and_lan_http(url, expected):
     client = worker.MasterClient(url, worker_id="node-a", worker_key=worker_key("node-a"))
     assert client.base_url == expected
     redirect = next(handler for handler in client.opener.handlers
@@ -277,9 +281,10 @@ def test_worker_allows_https_and_loopback(url, expected):
     assert redirect.redirect_request(None, None, 302, "Redirect", {}, "http://master.example") is None
 
 
-def test_worker_installer_requires_https_for_remote_masters(api):
+def test_worker_installer_uses_the_actual_http_or_https_address(api):
     path = "/api/bootstrap/install_worker.ps1"
-    assert api.get(f"http://testserver{path}").status_code == 400
+    response = api.get(f"http://testserver{path}")
+    assert response.is_success and "http://testserver" in response.text
     response = api.get(f"http://127.0.0.1:8000{path}")
     assert response.is_success and "http://127.0.0.1:8000" in response.text
     response = api.get(path)
@@ -330,11 +335,16 @@ def test_worker_custom_policy_and_solver_environment(tmp_path, monkeypatch, allo
         assert kwargs["shell"]
         assert not any(name.upper().startswith("JOBQUEUE_") for name in kwargs["env"])
         assert kwargs["env"]["SOLVER_LICENSE_TEST"] == "test fixture"
+        cwd = Path(kwargs["cwd"])
+        assert cwd.relative_to(tmp_path).parts[1:] == ("work", "board", "run-1")
+        assert all(Path(kwargs["env"][name]) == cwd.parents[2] / "tmp" for name in ("TEMP", "TMP", "TMPDIR"))
+        assert (cwd.parents[2] / "tmp").is_dir()
         launches.append(command)
         raise OSError("Test has inspected the process environment")
 
     monkeypatch.setattr(worker.subprocess, "Popen", inspect_launch)
     worker.execute_job(FakeMaster(), "node-a", tmp_path, {}, {
+        "worker_root": str(tmp_path), "work_dir": "board/run-1",
         "job_id": 1, "solver": "custom", "solver_mode": mode, "entry_file": "fixture-command",
     })
     assert len(launches) == int(allowed and mode == "real")

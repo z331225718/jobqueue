@@ -177,12 +177,11 @@ def test_public_kits_are_credential_free_and_use_the_https_address(api, monkeypa
     assert api.get("/api/bootstrap/cli_kit.zip", headers={"Host": "bad&host"}).status_code == 400
 
 
-def test_non_loopback_listener_requires_tls_and_pair_must_exist(monkeypatch, tmp_path):
+def test_lan_http_default_and_explicit_tls_pair_must_exist(monkeypatch, tmp_path):
     for key in ("JOBQUEUE_TLS_CERTFILE", "JOBQUEUE_TLS_KEYFILE"):
         monkeypatch.delenv(key, raising=False)
     assert launch.tls_options("127.0.0.1") == launch.tls_options("::1") == {}
-    with pytest.raises(SystemExit):
-        launch.tls_options("0.0.0.0")
+    assert launch.tls_options("0.0.0.0") == {}
     cert, key = tmp_path / "server.crt", tmp_path / "server.key"
     cert.touch()
     monkeypatch.setenv("JOBQUEUE_TLS_CERTFILE", str(cert))

@@ -39,6 +39,7 @@ def test_cancel_on_dispatch_skips_download_and_solver(tmp_path):
 def test_silent_aedt_timeout_and_cancel_are_distinct(tmp_path, monkeypatch, cancel, force_fallback):
     # Use the same command path and batch log as AEDT. No solver is installed
     # or discovered here. The fixture exits on its own if the watchdog fails.
+    monkeypatch.setattr(worker, "system_volume", lambda _: False)
     scratch = tmp_path / "scratch"
     if force_fallback:
         monkeypatch.setattr(worker.WinJobObject, "attach", lambda self, pid: False)

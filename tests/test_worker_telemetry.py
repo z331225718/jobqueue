@@ -109,6 +109,7 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     monkeypatch.setattr(worker.sys, "argv", ["worker.py", "--once", "--cores", str(override), "--scratch", str(tmp_path)])
     worker.main()
 
+    assert any(str(tmp_path) in v["roots"] for v in registration["disk_volumes"])
     assert registration["cpu_cores"] == expected
     assert registration["protocol"] == 2
     assert registration["physical_cores"] == physical and registration["logical_cores"] == 16
@@ -117,6 +118,7 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     assert idle and all("job_id" not in sample and "execution_id" not in sample for sample in [registration, *idle])
     for sample, execution_id in heartbeats:
         assert sample["job_id"] == 1 and execution_id == "current"
+        assert any(str(tmp_path) in v["roots"] for v in sample["disk_volumes"])
         assert sample["cpu_usage_percent"] == 75.0
         assert sample["total_ram_gb"] == 32 and sample["free_ram_gb"] == 6
 

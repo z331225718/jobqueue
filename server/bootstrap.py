@@ -19,6 +19,7 @@ def build_worker_kit_zip(master_url: str) -> bytes:
 
     default_cfg = {
         "server_url": master_url,
+        "scratch_roots": [],
         "poll_interval_sec": 1.5,
         "heartbeat_interval_sec": 2.0,
         "tags": ["windows", "lan", "eda"],
@@ -105,11 +106,13 @@ def build_worker_kit_zip(master_url: str) -> bytes:
         "JobQueue Windows LAN Compute Worker Kit\r\n"
         "========================================\r\n"
         f"Master Server: {master_url}\r\n\r\n"
-        "1. Download this kit over HTTPS when the Master is on a different machine, then unzip it on the worker.\r\n"
+        "1. Download from your trusted LAN Master over HTTP or HTTPS and unzip it on the worker.\r\n"
         "2. Get this machine's Worker ID and key from the Master administrator. The default ID is win-<lowercase hostname>.\r\n"
         "3. Set JOBQUEUE_WORKER_KEY in the environment that starts the worker. Set JOBQUEUE_WORKER_ID for a different ID.\r\n"
         "4. (Optional) Edit worker_config.json to fill real executable paths for Ansys/Sigrity/ADS/HSPICE.\r\n"
         "   If left empty, built-in prototype simulation engines run automatically for end-to-end testing.\r\n"
+        "   Use scratch_roots for dedicated local drives or JOBQUEUE_SCRATCH_ROOTS separated by semicolons.\r\n"
+        "   Automatic selection prefers non-system fixed drives. --scratch restricts the Worker to one root.\r\n"
         "5. Run start_worker.bat to join the cluster.\r\n"
         "   All simulation files run in an isolated temp folder and are completely erased after results return.\r\n"
     )
@@ -149,6 +152,7 @@ def build_cli_kit_zip(master_url: str) -> bytes:
         f"  python bsub.py login -u YOUR_NAME --server {master_url}\r\n\r\n"
         "Examples:\r\n"
         "  bsub -s hspice -d D:\\sims\\ddr5 -e top.sp -n 4 --wait\r\n"
+        "  Run bhosts to list paths. Choose --master-root and --worker-root, optionally --work-dir project/run1.\r\n"
         "  bjobs\r\n"
         "  bhosts\r\n"
         "  bpeek -f 1001\r\n"

@@ -15,7 +15,6 @@ import errno
 import glob
 import hashlib
 import http.client
-import ipaddress
 import json
 import math
 import mimetypes
@@ -48,7 +47,7 @@ from urllib.parse import urlsplit
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.7"
+WORKER_VERSION = "2.8"
 _INSTANCE_NAME = "JobQueue.ComputeWorker.v1"
 _PUBLICATION_WAIT_SEC = 600.0
 
@@ -284,10 +283,10 @@ def get_primary_ip() -> str:
 
 def get_disk_free_gb(path: Path) -> float:
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        _check_scratch_path(path)
         usage = shutil.disk_usage(path)
         return round(usage.free / (1024 ** 3), 2)
-    except OSError:
+    except (ValueError, OSError):
         return 0.0
 
 
@@ -441,11 +440,150 @@ def robust_rmtree(target: Path, retries: int = 20, delay: float = 0.3) -> tuple[
     )
 
 
+def _fixed_drives() -> list[Path]:
+    """Enumerate local fixed drives without polling network shares."""
+    if os.name != "nt":
+        return []
+    roots = []
+    present = ctypes.windll.kernel32.GetLogicalDrives()
+    for i, letter in enumerate(string.ascii_uppercase):
+        if not present & (1 << i):
+            continue
+        drive = f"{letter}:\\"
+        if ctypes.windll.kernel32.GetDriveTypeW(drive) == 3:
+            roots.append(Path(drive))
+    return roots
+
+
+def system_volume(path: Path) -> bool | None:
+    """Compare actual volumes, including drive aliases. Unknown is not safe for AEDT."""
+    try:
+        path = path.resolve(strict=True)
+        if os.name == "nt":
+            if not re.fullmatch(r"[A-Za-z]:", path.drive) or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+                return None
+            system = Path(os.environ.get("SystemRoot") or os.environ.get("SystemDrive", "C:") + "\\")
+            if path.drive.casefold() == system.drive.casefold():
+                return True
+        else:
+            system = Path("/")
+        return path.stat().st_dev == system.stat().st_dev
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def fixed_data_roots(purpose: str) -> list[Path]:
+    return [drive / "JobQueue" / purpose for drive in _fixed_drives() if system_volume(drive) is False]
+
+
+def disk_volumes(roots: list[Path], active_root: Path | None = None) -> list[dict]:
+    """Report each disk once. Never publish the user's OS temp path or job name."""
+    volumes = {drive: [] for drive in _fixed_drives()}
+    for root in roots:
+        try:
+            _check_scratch_path(root)
+            if not root.is_dir():
+                continue
+            drive = Path(root.anchor) if os.name == "nt" else root
+            while os.name != "nt" and drive.parent != drive and not drive.is_mount():
+                drive = drive.parent
+            volumes.setdefault(drive, []).append(str(root))
+        except (OSError, ValueError):
+            continue
+    result = []
+    for drive, paths in volumes.items():
+        try:
+            usage = shutil.disk_usage(drive)
+        except OSError:
+            continue
+        result.append({
+            "drive": drive.drive or str(drive),
+            "total_gb": round(usage.total / 1024**3, 2), "free_gb": round(usage.free / 1024**3, 2),
+            "is_system": system_volume(drive), "roots": paths,
+            "active": active_root is not None and str(active_root) in paths,
+        })
+    return result
+
+
+def _choose_scratch(roots: list[Path], job: dict[str, Any]) -> Path:
+    requested = job.get("worker_root")
+    if requested:
+        # execute_job checks the exact path before creating anything, even for an obsolete lease.
+        return next((p for p in roots if str(p) == requested), roots[0])
+    real_aedt = job.get("solver") == "ansys" and job.get("solver_mode") != "mock"
+    candidates = [p for p in roots if system_volume(p) is False and (not real_aedt or "'" not in str(p))]
+    return max(candidates or roots, key=get_disk_free_gb)
+
+
+def workspace_name(raw: str) -> str:
+    """Portable subdirectory, never a path supplied to the OS unchecked."""
+    name = raw.strip().replace("\\", "/")
+    if not name:
+        return ""
+    parts = name.split("/")
+    if (len(name) > 100 or any(
+        p in ("", ".", "..") or p.endswith((" ", ".")) or p.startswith(" ")
+        or re.search(r'[<>:"|?*\x00-\x1f]', p)
+        or re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", p.split(".")[0].rstrip(), re.I)
+        for p in parts
+    )):
+        raise ValueError("工作子目录请填写不超过 100 个字符的相对路径，例如 产品A/第一轮")
+    return name
+
+
+def _check_scratch_path(root: Path) -> None:
+    if not root.is_absolute() or root == root.parent or ".." in root.parts:
+        raise ValueError("Worker 工作根目录须为独立的绝对路径")
+    for folder in (*reversed(root.parents), root):
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            break
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Worker 工作路径不允许链接或重解析点 {folder}")
+
+
+def _scratch_roots(scratch: str, cfg: dict[str, Any], hostname: str) -> list[Path]:
+    if scratch:
+        candidates = [Path(scratch).expanduser().absolute()]
+    else:
+        configured = os.environ.get("JOBQUEUE_SCRATCH_ROOTS", "").strip()
+        names = configured.split(os.pathsep) if configured else cfg.get("scratch_roots", [])
+        if not isinstance(names, list) or not all(isinstance(s, str) and s.strip() for s in names):
+            raise ValueError("scratch_roots 应为工作根目录列表")
+        candidates = [Path(s.strip()).expanduser() for s in names] or fixed_data_roots("scratch")
+    if not candidates:
+        candidates = [Path(tempfile.gettempdir()) / f"jobqueue_scratch_{hostname.lower()}"]
+    ready = []
+    for root in dict.fromkeys(candidates):
+        try:
+            _check_scratch_path(root)
+            root.mkdir(parents=True, exist_ok=True)
+            _check_scratch_path(root)
+            with tempfile.TemporaryFile(dir=root):
+                pass
+        except (OSError, ValueError) as exc:
+            print(f"[Worker] 工作目录 {root} 不可用，{exc}")
+            continue
+        ready.append(root)
+    if not ready:
+        raise ValueError("无可写工作目录，请使用 --scratch 指定有可用空间的本地路径")
+    return ready
+
+
 def sweep_stale_scratch(scratch_root: Path) -> None:
-    """Purge any leftover job_* folders from prior crashes before accepting new work."""
+    """Only remove isolated job directories generated by this Worker."""
+    _check_scratch_path(scratch_root)
     scratch_root.mkdir(parents=True, exist_ok=True)
     for child in list(scratch_root.iterdir()):
-        if child.is_dir() and child.name.startswith("job_"):
+        if re.fullmatch(r"job_\d+_[0-9a-f]{8}", child.name) and child.is_dir():
+            try:
+                _check_scratch_path(child)
+            except (OSError, ValueError):
+                continue
+            if not (child / ".jobqueue-scratch").is_file():
+                continue
             ok, msg = robust_rmtree(child)
             print(f"[Worker Startup Sweep] {msg} (ok={ok})")
 
@@ -493,27 +631,20 @@ def valid_worker_key(value: object) -> bool:
 
 
 def worker_master_url(value: str) -> str:
-    """Permit cleartext only to a literal loopback address."""
-    invalid_url = "Set the Master URL to HTTPS or local loopback HTTP"
+    """Validate the configured Master without changing the chosen scheme."""
+    invalid_url = "Set the Master URL to HTTP or HTTPS without credentials, query, or fragment"
+    value = value.strip()
     try:
         url = urlsplit(value)
         hostname, port = url.hostname, url.port
     except ValueError as exc:
         raise ValueError(invalid_url) from exc
-    if not hostname or port == 0 or url.username is not None or url.query or url.fragment:
+    if (url.scheme not in ("http", "https") or not hostname or port == 0 or url.username is not None
+            or url.query or url.fragment or "\\" in value or any(ord(char) <= 32 for char in value)):
         raise ValueError(invalid_url)
-    if url.scheme == "https":
-        return url.geturl().rstrip("/")
-    if url.scheme != "http":
-        raise ValueError(invalid_url)
-    try:
-        address = ipaddress.ip_address("127.0.0.1" if hostname == "localhost" else hostname)
-    except ValueError as exc:
-        raise ValueError(invalid_url) from exc
-    if not address.is_loopback:
-        raise ValueError(invalid_url)
-    host = f"[{address}]" if address.version == 6 else str(address)
-    return url._replace(netloc=f"{host}:{port}" if port is not None else host).geturl().rstrip("/")
+    if url.scheme == "http" and hostname == "localhost":
+        url = url._replace(netloc="127.0.0.1" + (f":{port}" if port else ""))
+    return url.geturl().rstrip("/")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -718,7 +849,7 @@ def validate_aedt_args(extra_args: str) -> None:
     reserved = re.compile(
         r"^(?:[-/]+(?:machinelist|distributed|auto|local|remote|batchoptions|batchsolve|"
         r"batchsave|batchextract|runscript(?:andexit)?|grpcsrv|logfile|waitforlicense)"
-        r"|[-/]*(?:numcores|numgpus|numdistributedvariations))(?=[\s:=]|$)", re.I
+        r"|[-/]*(?:numcores|numgpus|numdistributedvariations|tempdirectory))(?=[\s:=]|$)", re.I
     )
     for token in tokens:
         option = token.replace('"', "").replace("'", "").strip()
@@ -1251,6 +1382,7 @@ class _JobControl:
     def __init__(self, job: dict[str, Any]) -> None:
         self.job_id = int(job["job_id"])
         self.execution_id = job.get("execution_id")
+        self.scratch_root: Path | None = None
         self.cancelled = threading.Event()
         self.superseded = threading.Event()
 
@@ -1317,6 +1449,7 @@ def execute_job(
 
     nonce = uuid.uuid4().hex[:8]
     job_root = scratch_root / f"job_{jid}_{nonce}"
+    created_scratch = False
     work_dir = job_root / "work"
     input_zip = job_root / "input.zip"
     result_zip = job_root / "result.zip"
@@ -1434,11 +1567,19 @@ def execute_job(
     flusher_thread.start()
 
     try:
+        if job.get("worker_root") and job["worker_root"] != str(scratch_root):
+            raise ValueError("指定的计算工作目录不在该节点的可用列表中")
+        _check_scratch_path(scratch_root)
+        work_dir = work_dir / workspace_name(job.get("work_dir", ""))
         solver = job["solver"]
         solver_mode = job.get("solver_mode", "auto")
         if solver == "custom" and (os.environ.get("JOBQUEUE_ALLOW_CUSTOM") != "1"
                                    or solver_mode not in ("auto", "real")):
             raise RuntimeError("Custom commands require JOBQUEUE_ALLOW_CUSTOM=1 and auto or real mode")
+        real_aedt = solver == "ansys" and solver_mode != "mock"
+        if real_aedt and system_volume(scratch_root) is not False:
+            raise RuntimeError("ANSYS 需要已确认的非系统盘 TMP，已在下载前停止，请检查节点工作目录")
+        control.scratch_root = scratch_root
         emit_log(f"[Worker {socket.gethostname()}] Preparing isolated scratch: {work_dir}")
         if execution_id:
             _preflight(job, scratch_root, staged=False)
@@ -1447,7 +1588,20 @@ def execute_job(
 
         # 1. Stage-in input.zip
         check_cancelled()
-        work_dir.mkdir(parents=True, exist_ok=True)
+        job_root.mkdir(parents=True, exist_ok=False)
+        created_scratch = True
+        (job_root / ".jobqueue-scratch").touch()
+        work_dir.mkdir(parents=True)
+        solver_temp = job_root / "tmp"
+        solver_temp.mkdir()
+        _check_scratch_path(solver_temp)
+        temp_system = system_volume(solver_temp)
+        temp_kind = {True: "系统盘", False: "非系统盘", None: "磁盘未知"}[temp_system]
+        emit_log(f"[Worker] TMP ({temp_kind}) {solver_temp}")
+        if real_aedt and (temp_system is not False or "'" in str(solver_temp)):
+            raise RuntimeError("无法为 ANSYS 设置非系统盘 TMP，请检查路径和单引号")
+        with tempfile.TemporaryFile(dir=solver_temp):
+            pass
         client.download_file(api("input.zip"), input_zip, cancelled_flag, **attempt)
         with zipfile.ZipFile(input_zip, "r") as zf:
             for info in zf.infolist():
@@ -1524,6 +1678,11 @@ def execute_job(
                 if not execution_id:
                     total_gb, _ = get_ram_gb()
                 ram_percent = _aedt_ram_percent(float(job.get("req_ram_gb", 4)), total_gb)
+                # AEDT can have a saved Temp override independent of Windows TEMP/TMP.
+                _check_scratch_path(solver_temp)
+                if system_volume(solver_temp) is not False:
+                    raise RuntimeError("ANSYS 临时目录已更改或不在非系统盘，已停止启动")
+                cmd_list.extend(["-BatchOptions", f"TempDirectory='{solver_temp.as_posix()}'"])
                 cmd_list.extend(["-Auto", "-Machinelist", f"list=localhost:-1:{cores}:{ram_percent}%:0"])
                 if extra_args:
                     extra_tokens = shlex.split(extra_args, posix=False)
@@ -1561,7 +1720,10 @@ def execute_job(
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.STDOUT,
                 "shell": (solver == "custom"),
-                "env": {name: value for name, value in os.environ.items() if not name.upper().startswith("JOBQUEUE_")},
+                "env": {
+                    **{name: value for name, value in os.environ.items() if not name.upper().startswith("JOBQUEUE_")},
+                    "TEMP": str(solver_temp), "TMP": str(solver_temp), "TMPDIR": str(solver_temp),
+                },
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -1743,7 +1905,7 @@ def execute_job(
         flush_logs()
 
         # STRICT ZERO-RESIDUE CLEANUP ON COMPUTE NODE
-        cleanup_verified, cleanup_detail = robust_rmtree(job_root)
+        cleanup_verified, cleanup_detail = robust_rmtree(job_root) if created_scratch else (True, "No scratch created")
         print(f"[Job {jid}] {final_status} | Zero-Residue Cleanup: {cleanup_detail}")
 
         if deferred is not None:
@@ -1752,6 +1914,7 @@ def execute_job(
                 "worker_id": worker_id,
                 "reason": str(deferred),
                 "free_ram_gb": deferred.free_ram_gb,
+                "scratch_root": str(scratch_root),
                 "scratch_free_gb": deferred.scratch_free_gb,
             }
         else:
@@ -1795,7 +1958,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="JobQueue Zero-Residue Windows Compute Worker")
-    parser.add_argument("--server", default="", help="Master HTTPS URL (HTTP is allowed for loopback only)")
+    parser.add_argument("--server", default="", help="Master URL (HTTP on a trusted LAN, or HTTPS)")
     parser.add_argument("--config", default=str(Path(__file__).resolve().parent / "worker_config.json"))
     parser.add_argument("--scratch", default="", help="Scratch directory for ephemeral job runs")
     parser.add_argument("--cores", type=int, default=0, help="Override advertised CPU core count")
@@ -1821,12 +1984,9 @@ def _run_worker(args: argparse.Namespace) -> None:
         client = MasterClient(server_url, worker_id=worker_id, worker_key=os.environ.get("JOBQUEUE_WORKER_KEY", ""))
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    scratch_root = (
-        Path(args.scratch).resolve()
-        if args.scratch
-        else Path(tempfile.gettempdir()) / f"jobqueue_scratch_{hostname.lower()}"
-    )
-    sweep_stale_scratch(scratch_root)
+    scratch_roots = _scratch_roots(args.scratch, cfg, hostname)
+    for root in scratch_roots:
+        sweep_stale_scratch(root)
 
     physical_cores, logical_cores = get_cpu_counts()
     cpu_cores = args.cores if args.cores > 0 else (physical_cores or logical_cores)
@@ -1841,21 +2001,24 @@ def _run_worker(args: argparse.Namespace) -> None:
     print(f"[JobQueue Worker] Host={hostname} | ID={worker_id} | Cores={cpu_cores} "
           f"(physical={physical_cores}, logical={logical_cores})")
     print(f"[JobQueue Worker] Master={server_url}")
-    print(f"[JobQueue Worker] Ephemeral Scratch={scratch_root} (Zero-Residue Verified)")
+    print(f"[JobQueue Worker] Scratch roots: {', '.join(map(str, scratch_roots))}")
     for sname, sinfo in solvers.items():
         mode_str = f"REAL ({sinfo['exe']})" if sinfo["installed"] else "PROTOTYPE MOCK (ready)"
         print(f"  - {sname.upper():8s}: {mode_str}")
 
-    def collect_metrics() -> dict[str, Any]:
+    def collect_metrics(current: _JobControl | None = None) -> dict[str, Any]:
         # Both the lease loop and the heartbeat thread may need to re-register.
         with sample_lock:
             cpu_usage = next(samples)
         tot_ram, fre_ram = get_ram_gb()
+        disks = {str(root): get_disk_free_gb(root) for root in scratch_roots}
         return {
             "cpu_usage_percent": cpu_usage,
             "total_ram_gb": tot_ram,
             "free_ram_gb": fre_ram,
-            "scratch_free_gb": get_disk_free_gb(scratch_root),
+            "scratch_free_gb": max(disks.values()),
+            "scratch_roots": disks,
+            "disk_volumes": disk_volumes(scratch_roots, current.scratch_root if current else None),
             "ip_address": get_primary_ip(),
         }
 
@@ -1874,7 +2037,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                 "cpu_cores": cpu_cores,
                 "physical_cores": physical_cores,
                 "logical_cores": logical_cores,
-                "scratch_root": str(scratch_root),
+                "scratch_root": max(metrics["scratch_roots"], key=metrics["scratch_roots"].get),
                 "solvers": solvers,
                 "tags": tags,
                 **metrics,
@@ -1901,7 +2064,7 @@ def _run_worker(args: argparse.Namespace) -> None:
             # completed job must never stop the next job on this machine.
             current = active_job
             try:
-                metrics = collect_metrics()
+                metrics = collect_metrics(current)
                 attempt = {}
                 if current and current.execution_id:
                     metrics["job_id"] = current.job_id
@@ -1952,6 +2115,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                 job["worker_core_limit"] = min(cpu_cores, job.get("worker_core_limit") or cpu_cores)
                 active_job = _JobControl(job)
                 try:
+                    scratch_root = _choose_scratch(scratch_roots, job)
                     execute_job(client, worker_id, scratch_root, solvers, job, active_job)
                 finally:
                     active_job = None

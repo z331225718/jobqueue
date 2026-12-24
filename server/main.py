@@ -19,15 +19,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from worker.worker import validate_aedt_args
 
-from . import auth, bootstrap, db, demo_templates, placement, projects, scheduler, storage, via_receipt, worker_auth
+from . import auth, bootstrap, db, demo_templates, placement, projects, scheduler, storage, via_receipt, worker_auth, workspaces
 from .config import (
     DEMO_ROOT,
     QUEUES,
@@ -43,6 +43,7 @@ from .config import (
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     placement.validate_settings()
+    workspaces.roots()
     ensure_directories()
     db.init_db()
     stop_event = asyncio.Event()
@@ -58,43 +59,12 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="JobQueue LAN Control Plane", version="0.1.0", lifespan=lifespan)
-
-
-async def _authorize_upload(request: Request) -> None:
-    # FastAPI normally parses multipart files before resolving dependencies.
-    # Reject an unknown sender before spooling, then recheck in the handler
-    # because a session or lease may change during a long upload.
-    if request.method != "POST":
-        return
-    path = request.url.path
-    if path == "/api/jobs/submit_upload":
-        await asyncio.to_thread(auth.require_user, request)
-        limit = storage.MAX_ARCHIVE_UNCOMPRESSED_BYTES
-    elif re.fullmatch(r"/api/jobs/[^/]+/result", path):
-        worker_auth.require_worker(request)
-        worker_auth.require_execution(request)
-        limit = storage.MAX_ARCHIVE_BYTES
-    else:
-        return
-    size = request.headers.get("content-length")
-    if size is not None:
-        if not size.isascii() or not size.isdecimal() or len(size) > 20:
-            raise HTTPException(400, "无效的上传长度")
-        # Allow room for the form fields and multipart boundaries.
-        if int(size) > limit + 8 * 1024**2:
-            raise HTTPException(413, "上传请求超过大小限制")
+uploads = APIRouter(route_class=workspaces.WorkspaceUploadRoute)
 
 
 @app.middleware("http")
 async def private_responses(request: Request, call_next):
-    try:
-        await _authorize_upload(request)
-    except HTTPException as exc:
-        response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
-    except db.DispatchConflict as exc:
-        response = await dispatch_conflict(request, exc)
-    else:
-        response = await call_next(request)
+    response = await call_next(request)
     if request.url.path.startswith("/api/") or request.url.path == "/":
         response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -117,9 +87,33 @@ async def dispatch_conflict(_request: Request, exc: db.DispatchConflict) -> JSON
 # ---------------------------------------------------------------------------
 
 
+class DiskVolume(BaseModel):
+    drive: str = Field(min_length=1, max_length=512)
+    total_gb: float = Field(ge=0, allow_inf_nan=False)
+    free_gb: float = Field(ge=0, allow_inf_nan=False)
+    is_system: bool | None = None
+    roots: list[str] = Field(default_factory=list, max_length=32)
+    active: bool = False
+
+    @model_validator(mode="after")
+    def check_volume(self):
+        if self.free_gb > self.total_gb or any(not root.strip() or len(root) > 512 for root in self.roots):
+            raise ValueError("无效的磁盘容量或工作路径")
+        return self
+
+
 class WorkerMetrics(BaseModel):
+    disk_volumes: list[DiskVolume] = Field(default_factory=list, max_length=64)
     cpu_usage_percent: float | None = Field(None, ge=0, le=100)
     free_ram_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
+    scratch_roots: dict[str, float] = Field(default_factory=dict, max_length=32)
+
+    @field_validator("scratch_roots")
+    @classmethod
+    def check_disks(cls, roots: dict[str, float]) -> dict[str, float]:
+        if any(not name.strip() or len(name) > 512 or gb < 0 or not math.isfinite(gb) for name, gb in roots.items()):
+            raise ValueError("无效的节点工作目录或可用容量")
+        return roots
 
 
 class WorkerRegisterReq(WorkerMetrics):
@@ -157,6 +151,7 @@ class LeaseReq(BaseModel):
 class ReleaseReq(BaseModel):
     worker_id: str
     reason: str = Field(min_length=1, max_length=1024)
+    scratch_root: str = Field("", max_length=512)
     free_ram_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
     scratch_free_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
 
@@ -167,7 +162,13 @@ class ResolveReq(BaseModel):
     reconcile_at: float
 
 
-class SubmitPathReq(BaseModel):
+class WorkspaceReq(BaseModel):
+    master_root: str = ""
+    worker_root: str = ""
+    work_dir: str = ""
+
+
+class SubmitPathReq(WorkspaceReq):
     job_name: str = ""
     submit_user: str = "engineer"
     operator_host: str = ""
@@ -186,7 +187,7 @@ class SubmitPathReq(BaseModel):
     timeout_sec: int = 3600
 
 
-class DemoSubmitReq(BaseModel):
+class DemoSubmitReq(WorkspaceReq):
     solver: str = "hspice"
     submit_user: str = "engineer"
     operator_host: str = ""
@@ -321,10 +322,25 @@ def _validate_resources(solver: str, mode: str, cores: int, ram: float, host: st
             raise HTTPException(400, str(exc)) from exc
 
 
-def _job_staging_dir(job_id: int) -> Path:
-    d = STAGING_DIR / str(job_id)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def _workspace_fields(root: Path, user: dict[str, Any], work_dir: str,
+                      worker_root: str, target_host: str, solver: str, mode: str) -> dict[str, str]:
+    worker_root = worker_root.strip()
+    real_aedt = solver == "ansys" and mode != "mock"
+    if worker_root or real_aedt:
+        allowed = worker_auth.configured_worker_ids()
+        target = target_host.strip().casefold()
+        nodes = [w for w in db.list_workers() if w["worker_id"] in allowed
+                 and (not target or target in (w["hostname"].casefold(), w["worker_id"].casefold()))
+                 and (not worker_root or worker_root in w["scratch_roots"])]
+        if worker_root and not nodes:
+            raise HTTPException(400, "计算节点没有提供此工作目录，请检查节点及目录选择")
+        # No registered node yet: keep automatic jobs queued until a verified Worker arrives.
+        if real_aedt and nodes and (worker_root or target or all(w["disk_volumes"] for w in nodes)):
+            if not any(worker_root in w["ansys_tmp_roots"] if worker_root else w["ansys_tmp_roots"]
+                       for w in nodes):
+                raise HTTPException(400, "ANSYS 的 TMP 需要非系统盘，请选择其他节点目录或更新 Worker")
+    master_dir, name = workspaces.prepare(root, user["user_id"], work_dir)
+    return {"master_dir": master_dir, "work_dir": name, "worker_root": worker_root}
 
 
 def _check_solver_access(user: dict[str, Any], solver: str, mode: str) -> None:
@@ -346,12 +362,12 @@ def _purge_terminal_input(job: dict[str, Any]) -> None:
         return
     # Never unlink an arbitrary path recorded by an old installation. A
     # concurrent Windows download can still have the staged file open.
-    path = STAGING_DIR / str(job["job_id"]) / "input.zip"
-    if path == Path(job["input_zip_path"]):
-        try:
+    try:
+        path = workspaces.job_folder(job) / "input.zip"
+        if path == Path(job["input_zip_path"]):
             path.unlink(missing_ok=True)
-        except OSError:
-            logging.getLogger(__name__).warning("暂存输入包清理失败，作业号 %s", job["job_id"], exc_info=True)
+    except (HTTPException, OSError):
+        logging.getLogger(__name__).warning("暂存输入包清理失败，作业号 %s", job["job_id"], exc_info=True)
 
 
 def _readable_job(job_id: int, user: dict[str, Any]) -> dict[str, Any]:
@@ -707,6 +723,7 @@ def api_overview(
         "recommended_url": url,
         "request_base_url": url,
         "demo_root": str(projects.personal_directory(_user)),
+        "master_roots": workspaces.options(),
         "workers": workers,
         "overview": db.get_cluster_overview(workers),
     }
@@ -719,6 +736,7 @@ def _visible_workers(user: dict[str, Any]) -> list[dict[str, Any]]:
     for worker in workers:
         if worker["worker_id"] not in allowed or worker["protocol"] < minimum_protocol:
             worker["status"] = "OFFLINE"
+            worker.update(disk_volumes=[], scratch_roots={}, ansys_tmp_roots=[], scratch_free_gb=0.0)
     if user["role"] != "admin":
         for worker in workers:
             worker.pop("scratch_root", None)
@@ -811,6 +829,8 @@ def api_worker_register(req: WorkerRegisterReq, request: Request,
     worker_auth.require_matching_worker(authenticated_id, req.worker_id)
     worker_auth.require_protocol(req.protocol)
     payload = req.model_dump()
+    if req.scratch_roots:
+        payload["scratch_free_gb"] = max(req.scratch_roots.values())
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
     worker = db.upsert_worker_register(payload)
@@ -827,6 +847,13 @@ def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Reque
         raise db.DispatchConflict("An execution heartbeat requires job_id and X-JobQueue-Execution-ID")
     payload = req.model_dump(exclude_unset=True)
     payload["execution_id"] = execution_id
+    if req.scratch_free_gb is not None or "scratch_roots" in payload or "disk_volumes" in payload:
+        # Include nested defaults, e.g. a disk with no work roots.
+        payload["disk_volumes"] = [disk.model_dump() for disk in req.disk_volumes]
+    if "scratch_roots" in payload:
+        payload["scratch_free_gb"] = max(req.scratch_roots.values(), default=0.0)
+    elif req.scratch_free_gb is not None:
+        payload["scratch_roots"] = {}  # A legacy sample does not refresh per-directory values.
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
     result = db.update_worker_heartbeat(authenticated_id, payload, minimum_protocol=1 if allow_legacy else 2)
@@ -927,8 +954,11 @@ def api_submit_path(
 
     job_name = req.job_name.strip() or f"{solver}_{Path(entry_rel).stem}"
     op_host = req.operator_host.strip() or current_user.get("default_operator_host") or socket.gethostname()
+    workspace = _workspace_fields(workspaces.select_root(req.master_root), current_user,
+                                  req.work_dir, req.worker_root, req.target_host, solver, solver_mode)
 
     job = db.create_job(
+        **workspace,
         job_name=job_name,
         submit_user=current_user["username"],
         operator_host=op_host,
@@ -949,13 +979,19 @@ def api_submit_path(
         timeout_sec=req.timeout_sec,
     )
     jid = int(job["job_id"])
-    input_zip = _job_staging_dir(jid) / "input.zip"
+    input_zip = None
     try:
+        input_zip = workspaces.job_folder(job, new=True) / "input.zip"
         manifest = storage.pack_directory_to_zip(proj_dir, input_zip)
         _accept_input(jid, input_zip, manifest)
     except Exception as exc:
         db.fail_input_package(jid, str(exc))
-        input_zip.unlink(missing_ok=True)
+        if input_zip is not None:
+            input_zip.unlink(missing_ok=True)
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, OSError):
+            raise workspaces.disk_error(exc) from exc
         raise HTTPException(status_code=400, detail=f"工程打包失败，{exc}") from exc
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
@@ -977,6 +1013,7 @@ def api_demo_create_and_submit(
     except (ValueError, OSError) as exc:
         raise HTTPException(400, "无法创建演示工程，请检查个人工程目录") from exc
     sub_req = SubmitPathReq(
+        master_root=req.master_root, worker_root=req.worker_root, work_dir=req.work_dir,
         job_name=job_name,
         submit_user=current_user["username"],
         operator_host=req.operator_host or current_user.get("default_operator_host") or socket.gethostname(),
@@ -1006,9 +1043,13 @@ def _save_upload(archive: UploadFile, target: Path) -> None:
             stream.write(chunk)
 
 
-@app.post("/api/jobs/submit_upload")
+@uploads.post("/api/jobs/submit_upload")
 async def api_submit_upload(
+    request: Request,
     current_user: dict[str, Any] = Depends(auth.require_user),
+    master_root: str = Query(default="", description="主控工作根目录，上传文件之前选盘"),
+    worker_root: str = Form(default=""),
+    work_dir: str = Form(default=""),
     job_name: str = Form(default=""),
     submit_user: str = Form(default="engineer"),
     operator_host: str = Form(default=""),
@@ -1057,7 +1098,12 @@ async def api_submit_upload(
             raise HTTPException(400, "无效的工程入口路径") from exc
 
     effective_name = job_name.strip() or f"{solver_l}_{Path(entry_norm).stem}"
+    if (await request.form()).get("master_root", master_root) != master_root:
+        raise HTTPException(400, "请通过 URL 查询参数 master_root 选择主控目录，以便上传前完成选盘")
+    workspace = await asyncio.to_thread(_workspace_fields, request.state.upload_root, current_user,
+                                        work_dir, worker_root, target_host, solver_l, mode_l)
     job = db.create_job(
+        **workspace,
         job_name=effective_name,
         submit_user=current_user["username"],
         operator_host=operator_host.strip() or current_user.get("default_operator_host") or "remote-operator",
@@ -1077,15 +1123,12 @@ async def api_submit_upload(
         timeout_sec=timeout_sec,
     )
     jid = int(job["job_id"])
-    staging = _job_staging_dir(jid)
-    input_zip = staging / "input.zip"
-
-    raw_zip = staging / "_raw_upload.zip"
+    input_zip = None
     try:
+        input_zip = workspaces.job_folder(job, new=True) / "input.zip"
         if archive is not None:
-            await asyncio.to_thread(_save_upload, archive, raw_zip)
-            # Keep the event loop available for other jobs' heartbeats during compression.
-            manifest = await asyncio.to_thread(storage.sanitize_uploaded_zip_and_manifest, raw_zip, input_zip)
+            # Read the per-request spool directly. Large ZIPs need only one temporary copy.
+            manifest = await asyncio.to_thread(storage.sanitize_uploaded_zip_and_manifest, archive.file, input_zip)
         else:
             rel_list = json.loads(relative_paths)
             if not isinstance(rel_list, list) or (rel_list and len(rel_list) != len(files)):
@@ -1100,10 +1143,13 @@ async def api_submit_upload(
         _accept_input(jid, input_zip, manifest)
     except Exception as exc:
         db.fail_input_package(jid, str(exc))
-        input_zip.unlink(missing_ok=True)
+        if input_zip is not None:
+            input_zip.unlink(missing_ok=True)
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, OSError):
+            raise workspaces.disk_error(exc) from exc
         raise HTTPException(status_code=400, detail=f"Upload packaging failed: {exc}") from exc
-    finally:
-        raw_zip.unlink(missing_ok=True)
 
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
@@ -1187,7 +1233,7 @@ def api_job_release(job_id: int, req: ReleaseReq, worker_id: worker_auth.WorkerI
                     execution_id: worker_auth.ExecutionId) -> dict[str, Any]:
     worker_auth.require_matching_worker(worker_id, req.worker_id)
     job = db.release_before_start(job_id, execution_id, worker_id, req.reason,
-                                  req.free_ram_gb, req.scratch_free_gb)
+                                  req.free_ram_gb, req.scratch_free_gb, req.scratch_root)
     if job is None:
         raise HTTPException(404, "Job not found")
     _purge_terminal_input(job)
@@ -1233,18 +1279,12 @@ def api_get_logs(
     }
 
 
-@app.post("/api/jobs/{job_id}/result")
+@uploads.post("/api/jobs/{job_id}/result")
 async def api_upload_result(job_id: int, worker_id: worker_auth.WorkerId, execution_id: worker_auth.ExecutionId,
                             archive: UploadFile = File(...)) -> dict[str, Any]:
-    if db.input_for_execution(job_id, execution_id, worker_id=worker_id) is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    if job["cancel_requested"]:
-        raise HTTPException(status_code=409, detail="Job cancelled before result upload")
-    staging = _job_staging_dir(job_id)
+    # Recheck ownership after the potentially long upload.
+    job = await asyncio.to_thread(workspaces.result_job, job_id, worker_id, execution_id)
+    staging = workspaces.job_folder(job)
     result_zip = staging / "result.zip"
     # Keep concurrent/stale uploads separate until the winning attempt has
     # atomically entered STAGE_OUT. Never use a client identifier as a path.
@@ -1353,7 +1393,7 @@ def api_ack_return(
     if not job["result_zip_path"]:
         raise HTTPException(404, "结果包不可用")
     if req.purge_staging:
-        path = STAGING_DIR / str(job_id) / "result.zip"
+        path = workspaces.job_folder(job) / "result.zip"
         if Path(job["result_zip_path"]) != path:
             raise HTTPException(409, "旧结果路径不在当前暂存区，无法自动清理")
         try:
@@ -1404,3 +1444,6 @@ def api_install_worker_ps1(request: Request) -> PlainTextResponse:
 @app.get("/api/bootstrap/worker.py")
 def api_bootstrap_worker_py() -> PlainTextResponse:
     return PlainTextResponse(content=WORKER_SCRIPT_PATH.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
+
+
+app.include_router(uploads)

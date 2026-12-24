@@ -138,6 +138,13 @@ def _matches(worker: Row, name: str) -> bool:
     return name in (_key(worker["worker_id"]), _key(worker["hostname"]))
 
 
+def data_roots(worker: Row, *, aedt: bool = False) -> set[str]:
+    """Only accept a Worker-confirmed data volume containing a registered work root."""
+    roots = worker.get("scratch_roots") or {}
+    return {root for disk in worker.get("disk_volumes", []) if disk.get("is_system") is False
+            for root in disk.get("roots", []) if root in roots and (not aedt or "'" not in root)}
+
+
 class _Cluster:
     def __init__(self, workers: list[Row], active: list[Row], now: float):
         self.workers = workers
@@ -193,7 +200,22 @@ class _Cluster:
             pct = int(Decimal(str(ram)) * 100 / Decimal(str(total)))
             if not 1 <= pct <= 99:
                 return f"申请 {ram:g} GB 在本机无法表示为 AEDT 的 1–99% RAM Limit"
-        disk = w.get("scratch_free_gb")
+        roots = w.get("scratch_roots") or {}
+        selected = job.get("worker_root")
+        if (selected or job.get("work_dir")) and not roots:
+            return "节点未上报工作目录，请升级 Worker 或选择支持的节点"
+        if selected and selected not in roots:
+            return "未提供指定的计算工作目录"
+        real_aedt = job["solver"] == "ansys" and job.get("solver_mode") != "mock"
+        data = data_roots(w, aedt=real_aedt)
+        if real_aedt and (not data or (selected and selected not in data)):
+            return "ANSYS 的 TMP 必须位于非系统盘，请检查工作目录或升级 Worker"
+        if selected:
+            disk = roots[selected]
+        elif data:
+            disk = max(roots[path] for path in data)
+        else:
+            disk = w.get("scratch_free_gb")
         if disk is None or not math.isfinite(disk) or disk < scratch:
             return f"临时盘需 {scratch:.2f} GB，可用 {disk or 0:g} GB"
         return ""

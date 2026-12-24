@@ -670,7 +670,24 @@ html, body {
 .host-pill-card + .host-pill-card { border-top: 1px solid var(--border); }
 .host-pill-card .host-top { align-items: center; }
 .host-pill-card .host-solvers { justify-content: flex-end; }
-.host-pill-card .host-bars { gap: clamp(16px, 2.5vw, 40px); }
+.host-pill-card .host-bars { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(12px, 1.8vw, 28px); }
+.host-pill-card .bar-lbl { flex-wrap: wrap; }
+.host-pill-card .load-detail { overflow-wrap: anywhere; }
+.host-pill-card .progress-fill.disk, .volume-list .progress-fill { background: var(--cyan); }
+.volume-list { display: grid; gap: 9px; border-top: 1px solid var(--border); padding-top: 10px; }
+.volume-head, .volume-label { display: flex; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
+.volume-head { font-weight: 600; font-size: 12px; }
+.volume-head span, .volume-label { font-size: 11.5px; font-weight: 500; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.volume-label { margin-bottom: 4px; }
+.volume-label b { font-family: var(--font-mono); color: var(--text-primary); }
+.volume-list .progress-bar { height: 5px; }
+.volume-list .is-system .progress-fill { background: var(--text-muted); }
+.volume-list .disk-low .progress-fill, .host-pill-card .progress-fill.disk-low { background: var(--rose); }
+.volume-list .disk-low .volume-label span:last-child { color: var(--rose); }
+.volume-head .tmp-ready { color: var(--emerald); }
+.volume-head .tmp-blocked { color: var(--amber); }
+.volume-label .in-use { color: var(--brand); font-weight: 600; }
+.volume-path { margin-top: 3px; color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
 .host-pill-card .progress-bar { background: var(--border); }
 
 /* Hosts Full Grid */
@@ -926,6 +943,14 @@ html, body {
 .field-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .dispatch-fields { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 164px), 1fr)); gap: 10px; }
 #submitModal .field, #submitModal .field :is(select,input) { min-width: 0; }
+.workspace-fields { display: grid; grid-template-columns: 1fr 1fr .85fr; gap: 10px; margin-top: 12px; }
+.workspace-fields label { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.workspace-fields label span { font-weight: 500; color: var(--brand); font-variant-numeric: tabular-nums; }
+#workspaceHint { margin-top: 6px; line-height: 1.5; overflow-wrap: anywhere; }
+.tmp-status { margin-top: 6px; padding: 7px 10px; border-radius: 6px; background: var(--emerald-soft); color: var(--emerald); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.tmp-status.warn { color: var(--amber); background: var(--amber-soft); }
+.tmp-status.blocked { color: var(--rose); background: var(--rose-soft); }
+#drawerWorkDir { white-space: pre-line; overflow-wrap: anywhere; }
 .field .host-fallback { display: flex; align-items: center; gap: 5px; font-weight: 400; }
 #dispatchHint { margin-top: 8px; line-height: 1.5; }
 .input-btn-row { display: flex; gap: 7px; }
@@ -1021,6 +1046,10 @@ html, body {
 .project-pickers { gap: 7px; }
 #openBrowseBtn { color: var(--brand); border-color: var(--brand); }
 #openBrowseBtn:hover { background: var(--brand-soft); }
+.ansys-upload { margin-top: 10px; font-size: 13px; }
+.ansys-upload label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.ansys-upload .project-source { margin-top: 8px; }
+#aedbSummary { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .project-entry { margin-top: 12px; }
 .project-entry select { width: 100%; text-overflow: ellipsis; }
 .project-note, #uploadProblem { margin-top: 6px; }
@@ -1242,7 +1271,7 @@ html, body {
   .host-pill-card .host-solvers { max-width: 150px; }
 }
 @media (max-width: 560px) {
-  #submitModal :is(.field-row-2-1,.dispatch-fields) { grid-template-columns: minmax(0,1fr); }
+  #submitModal :is(.field-row-2-1,.dispatch-fields,.workspace-fields) { grid-template-columns: minmax(0,1fr); }
   #resourceSummary { display: block; margin: 5px 0 0; }
   .content-area { padding: 14px 12px 28px; }
   .card-title-row { flex-wrap: wrap; }
@@ -1250,6 +1279,8 @@ html, body {
   .kpi-card { padding: 10px; }
   .kpi-card:first-child { grid-column: 1 / -1; }
   .host-pill-card, .host-card .host-bars { gap: 10px; }
+  .host-pill-card .host-bars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .host-pill-card .load-meter:last-child { grid-column: 1 / -1; }
   .host-pill-card .host-solvers { max-width: 94px; }
   .hosts-grid { padding: 12px; }
 }

@@ -24,6 +24,7 @@
     schedulerProtocol: 0,
     demoRoot: "",
     workers: [],
+    masterRoots: [],
     jobs: [],
     cancelRequests: new Set(),
     users: [],
@@ -204,9 +205,10 @@
     window.getSelection()?.removeAllRanges();
     for (const id of [
       "subJobName", "subOperatorDir", "subSolverVersion", "jobSearchInput",
-      "uploadFolderInput", "uploadZipInput",
+      "uploadFolderInput", "uploadZipInput", "uploadAedtInput", "uploadAedbInput",
     ]) $(id).value = "";
-    $("subTargetHost").value = "";
+    $("subTargetHost").value = $("subWorkDir").value = "";
+    $("subMasterRoot").value = $("subWorkerRoot").value = "";
     $("subPreferHost").checked = false;
     $("subSolverMode").value = "auto";
     $("subCores").value = $("subCores").defaultValue;
@@ -446,6 +448,7 @@
       $("navNodesBadge").textContent = ov.nodes_online;
 
       state.workers = ovRes.workers;
+      state.masterRoots = ovRes.master_roots || [];
       const online = state.workers.filter((w) => w.status === "ONLINE");
       const cpuCount = online.filter((w) => w.cpu_usage_percent != null).length;
       $("kpiCpuUsage").textContent = percent(ov.cpu_usage_percent);
@@ -494,7 +497,43 @@
     return ["v2.1", "v2.2"].includes(workerVersion(w));
   }
 
-  function renderHostLoad(w) {
+  function volumeUsage(disk) {
+    return disk?.total_gb > 0 ? Math.min(100, Math.max(0, 100 * (1 - disk.free_gb / disk.total_gb))) : null;
+  }
+
+  function bestWorkVolume(w) {
+    const disks = (w.disk_volumes || []).filter(d => d.roots?.length);
+    return disks.sort((a, b) => Number(b.active) - Number(a.active)
+      || Number(b.is_system === false) - Number(a.is_system === false) || b.free_gb - a.free_gb)[0];
+  }
+
+  function renderDisks(w) {
+    const disks = w.disk_volumes || [];
+    if (w.status === "OFFLINE" || !disks.length) {
+      return '<div class="muted-sm">磁盘 · ' + (w.status === "OFFLINE" ? "节点离线" : "暂无有效采样") + '</div>';
+    }
+    const verified = disks.filter(d => d.roots.some(root => w.ansys_tmp_roots?.includes(root))).map(d => d.drive);
+    const heading = verified.length
+      ? '<span class="tmp-ready">ANSYS TMP 可用 ' + esc(verified.join(" / ")) + '</span>'
+      : '<span class="tmp-blocked">ANSYS TMP 缺少已核验的数据盘</span>';
+    const rows = disks.map(d => {
+      const usage = volumeUsage(d);
+      const role = d.is_system === true ? "系统盘" : d.is_system == null ? "未核验" : d.roots.length ? "工作盘" : "数据盘";
+      const low = d.free_gb < 1 || usage >= 95;
+      const paths = d.roots.map(root => '<div class="volume-path mono">' + esc(root) + '</div>').join("");
+      return `<div class="volume-row ${d.is_system ? "is-system" : ""} ${low ? "disk-low" : ""}">
+        <div class="volume-label">
+          <span><b>${esc(d.drive)}</b> · ${role} ${d.active ? '<span class="in-use">TMP 使用中</span>' : ""}</span>
+          <span>余 ${gb(d.free_gb)} / ${gb(d.total_gb)} GB · 已用 ${percent(usage)}</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${usage ?? 0}%"></div></div>
+        ${paths}
+      </div>`;
+    }).join("");
+    return `<div class="volume-list"><div class="volume-head">本机磁盘${heading}</div>${rows}</div>`;
+  }
+
+  function renderHostLoad(w, compact = false) {
     const cpuDetail = needsWorkerUpdate(w) ? "请更新 Worker"
       : w.status === "DRAINED" ? "已暂停分发"
       : w.available_cores == null ? `— / ${w.core_capacity} 核`
@@ -507,10 +546,15 @@
         <div class="load-detail">${detail}</div>
       </div>`;
     }
+    const disk = compact && w.status !== "OFFLINE" ? bestWorkVolume(w) : null;
+    const usage = volumeUsage(disk);
+    const diskLabel = disk ? (disk.active ? "TMP " : "工作盘 ") + esc(disk.drive) : "工作盘";
+    const diskDetail = disk ? "余 " + gb(disk.free_gb) + " / " + gb(disk.total_gb) + " GB" : "暂无磁盘采样";
     const exclusive = state.schedulerProtocol >= 2 && w.allocated_cores > 0;
     return `<div class="host-bars">
       ${meter("CPU", w.cpu_usage_percent, cpuDetail, "blue")}
       ${meter("内存", w.ram_usage_percent, ramDetail, "amber")}
+      ${compact ? meter(diskLabel, usage, diskDetail, disk?.free_gb < 1 || usage >= 95 ? "disk-low" : "disk") : ""}
     </div>${exclusive ? '<div class="muted-sm">整机独占中，暂不接新作业</div>' : ""}`;
   }
 
@@ -535,7 +579,7 @@
             </div>
             <span class="pill-badge st-${esc(w.status)}">${esc(w.status)}</span>
           </div>
-          ${renderHostLoad(w)}
+          ${renderHostLoad(w, true)}
           <div class="host-solvers">${realSolvers || '<span class="muted-sm">Mock Ready</span>'}</div>
         </div>`;
       })
@@ -571,6 +615,8 @@
           ? '<div class="host-warn">此节点未上报 CPU 负载。节点空闲后，使用下方新版 Worker 套件，设置管理员分配的密钥并重启进程。</div>'
           : !isOffline && needsCancelUpdate(w)
           ? '<div class="host-warn">求解器没有输出时，旧版 Worker 可能无法响应 bkill。节点空闲后，请使用下方新版 Worker 套件。</div>'
+          : !isOffline && !Object.keys(w.scratch_roots || {}).length
+          ? '<div class="host-warn">此节点未上报工作目录，空闲后升级到 Worker v2.8 即可在提交时选盘。</div>'
           : "";
 
         const adminBtns = isAdmin
@@ -597,6 +643,7 @@
             <div class="sample-time">${sample}</div>
           </div>
 
+          ${renderDisks(w)}
           <div class="host-solvers">${solverChips}</div>
           ${state.schedulerProtocol >= 2 && !isOffline && !(w.protocol >= 2) ? '<div class="host-warn">当前 Worker 协议不支持真实 AEDT 作业，请升级至 v2.5 或以上。</div>' : ""}
           ${outdatedNotice}
@@ -608,6 +655,76 @@
         </div>`;
       })
       .join("");
+  }
+
+  function showDiskSpace(sel) {
+    const opt = sel.selectedOptions[0];
+    sel.title = opt.text;
+    $(sel.id + "Free").textContent = opt.disabled ? "请重选" : opt.dataset.space || "";
+  }
+
+  function syncWorkspaceSelects() {
+    const host = $("subTargetHost").value;
+    const realAnsys = state.selectedSolver === "ansys" && $("subSolverMode").value !== "mock";
+    const disks = new Map();
+    const nodes = state.workers.filter(w => w.status === "ONLINE" && (!host || host === w.hostname));
+    const data = new Set();
+    const system = new Set();
+    for (const w of nodes) {
+      for (const d of w.disk_volumes || []) {
+        for (const root of d.roots) {
+          if (d.is_system === true) system.add(root);
+          if (d.is_system === false) data.add(root);
+        }
+      }
+      for (const [root, free] of Object.entries(w.scratch_roots || {})) {
+        if (realAnsys && !w.ansys_tmp_roots?.includes(root)) continue;
+        disks.set(root, Math.max(disks.get(root) || 0, free));
+      }
+    }
+    function fill(id, roots, auto) {
+      const sel = $(id);
+      if (document.activeElement === sel) return;
+      const chosen = sel.value;
+      const options = [new Option(auto, "")];
+      if (roots.length) options[0].dataset.space = (id === "subMasterRoot" ? "余 " : "最多 ") + gb(roots[0][1]) + " GB";
+      for (const [root, free] of roots) {
+        const opt = new Option(root + " · 余 " + gb(free) + " GB", root);
+        opt.dataset.space = "余 " + gb(free) + " GB";
+        options.push(opt);
+      }
+      if (chosen && !roots.some(([root]) => root === chosen)) {
+        const missing = new Option(chosen + " · 不可用，请重选", chosen);
+        missing.disabled = true;
+        options.push(missing);
+      }
+      sel.replaceChildren(...options);
+      sel.value = chosen;
+      showDiskSpace(sel);
+    }
+    const master = state.masterRoots.map(m => [m.root, m.free_gb]);
+    fill("subMasterRoot", master, master.length ? "自动 · " + master[0][0] : "自动选盘");
+    const worker = [...disks].sort((a, b) => Number(data.has(b[0])) - Number(data.has(a[0])) || b[1] - a[1]);
+    fill("subWorkerRoot", worker, realAnsys ? "自动 · 仅非系统盘" : "自动 · 优先数据盘");
+    const choice = $("subWorkerRoot").value;
+    const picked = choice || (worker.length === 1 ? worker[0][0] : "");
+    const masterChoice = $("subMasterRoot").value;
+    const masterInfo = masterChoice ? state.masterRoots.find(m => m.root === masterChoice) : state.masterRoots[0];
+    const tmp = picked ? picked + (picked.includes("\\") ? "\\job_…\\tmp" : "/job_…/tmp") : "任务独立目录";
+    const blocked = realAnsys && ((choice && !disks.has(choice)) || (nodes.length && !disks.size));
+    const risk = !realAnsys && (picked ? system.has(picked) || !data.has(picked)
+      : nodes.some(w => !w.disk_volumes?.some(d => d.is_system === false && d.roots.length)));
+    let message = blocked ? "ANSYS 的 TMP 需要已核验的非系统盘，请更换节点目录或升级 Worker。"
+      : !disks.size ? "暂无节点上报可选目录，等待可用节点。" + (realAnsys ? "ANSYS 仅在非系统盘运行。" : "")
+      : realAnsys ? "ANSYS TMP · 已核验非系统盘 · " + tmp
+      : risk ? "节点 TMP 可能使用系统盘或尚未核验 · " + tmp
+      : "节点 TMP · 非系统盘 · " + tmp;
+    if (masterInfo?.is_system) message += "　主控暂存区位于系统盘。";
+    $("tmpStatus").textContent = message;
+    $("tmpStatus").className = "tmp-status" + (blocked ? " blocked" : risk || !disks.size || masterInfo?.is_system ? " warn" : "");
+    $("workspaceHint").textContent = "每个任务单独运行，节点完成后自动清理。"
+      + (nodes.length > 1 ? "同名目录显示在线节点中的最大可用空间。" : "");
+    return blocked ? message : "";
   }
 
   function syncTargetHostSelect() {
@@ -632,6 +749,7 @@
       sel.value = current;
     }
     $("solverVersions").innerHTML = Array.from(versions, (v) => `<option value="${esc(v)}"></option>`).join("");
+    syncWorkspaceSelects();
     updateCliPreview();
   }
 
@@ -949,6 +1067,8 @@ bkill 1005`;
       target_host: prefer ? "" : host,
       preferred_host: prefer ? host : "",
       solver_version: version,
+      worker_root: $("subWorkerRoot").value,
+      work_dir: $("subWorkDir").value.trim(),
       // An older Master treats auto as permission to substitute a mock solver.
       solver_mode: !upgraded && ansys && mode === "auto" ? "real" : mode,
     };
@@ -971,13 +1091,22 @@ bkill 1005`;
     const n = $("subCores").value || 2;
     const m = $("subRam").value || 4;
     const q = $("subQueue").value || "normal";
+    const localAedt = ansys && state.submitMode === "upload";
     const d = state.submitMode === "server_path" ? $("subOperatorDir").value.trim() || "D:\\sims\\project"
-      : ".\\" + (state.upload?.files ? state.upload.name : "project");
+      : localAedt ? "." : ".\\" + (state.upload?.files ? state.upload.name : "project");
     const e = (state.submitMode === "server_path" ? $("subEntryFilePath").value.trim() : uploadEntry())
       || SOLVER_DEFAULTS[s].entry;
     const a = $("subExtraArgs").value.trim();
 
     let cmd = `bsub -s ${s} -q ${q} -n ${n} -M ${m} -d "${d}" -e "${e}"`;
+    $("cliPreviewLabel").textContent = localAedt ? "等效 CLI 命令 · 在工程目录中运行" : "等效 CLI 命令预览";
+    if (localAedt) {
+      const db = state.upload?.aedb?.name || e.replace(/\.aedt$/i, ".aedb");
+      cmd += $("uploadLayout").checked ? ` --aedb "${db}"` : " --aedt-only";
+    }
+    if ($("subMasterRoot").value) cmd += ' --master-root "' + $("subMasterRoot").value + '"';
+    if (opts.worker_root) cmd += ' --worker-root "' + opts.worker_root + '"';
+    if (opts.work_dir) cmd += ' --work-dir "' + opts.work_dir + '"';
     if (opts.target_host) cmd += ` -m "${opts.target_host}"`;
     if (opts.preferred_host) cmd += ` --preferred-host "${opts.preferred_host}"`;
     if (opts.solver_version) cmd += ` --solver-version "${opts.solver_version}"`;
@@ -997,12 +1126,13 @@ bkill 1005`;
       button.classList.toggle("active", button.dataset.solver === solver);
     }
     if (state.selectedSolver !== solver && $("subSolverMode").value === "mock") $("subSolverMode").value = "auto";
+    const changeUploadKind = (state.selectedSolver === "ansys") !== (solver === "ansys");
     state.selectedSolver = solver;
     const defaults = SOLVER_DEFAULTS[solver];
     $("subEntryFilePath").value = defaults.entry;
     $("subExtraArgs").value = defaults.args;
-    renderUploadEntry();
-    updateCliPreview();
+    syncWorkspaceSelects();
+    setUpload(changeUploadKind ? null : state.upload);
   }
 
   function openModal(id) {
@@ -1013,6 +1143,7 @@ bkill 1005`;
     if (id === "submitModal") {
       setUpload(null);
       $("uploadFolderInput").value = $("uploadZipInput").value = "";
+      $("uploadAedtInput").value = $("uploadAedbInput").value = "";
       setAlert("submitErrorBanner");
       setAlert("uploadProblem");
     } else if (id === "browseModal") {
@@ -1041,6 +1172,7 @@ bkill 1005`;
   }
 
   function uploadEntry() {
+    if (state.selectedSolver === "ansys") return state.upload?.aedt?.name || "";
     return $("uploadEntrySelect").hidden ? $("subEntryFileUpload").value.trim() : $("uploadEntrySelect").value;
   }
 
@@ -1049,6 +1181,8 @@ bkill 1005`;
     const project = state.upload;
     const select = $("uploadEntrySelect");
     const input = $("subEntryFileUpload");
+    const ansys = state.selectedSolver === "ansys";
+    $("uploadEntryField").classList.toggle("hidden", ansys);
     const manual = Boolean(project && (project.archive || state.selectedSolver === "custom"));
     select.hidden = manual;
     input.classList.toggle("hidden", !manual);
@@ -1056,7 +1190,7 @@ bkill 1005`;
     input.placeholder = "请输入相对路径，例如 " + SOLVER_DEFAULTS[state.selectedSolver].entry;
     $("uploadEntryLabel").htmlFor = manual ? input.id : select.id;
     select.replaceChildren(new Option("选择文件夹后自动识别", ""));
-    select.disabled = !project || manual;
+    select.disabled = ansys || !project || manual;
     if (select.disabled) return;
 
     const { matches, others, selected } = ProjectUpload.choices(project.entries, state.selectedSolver);
@@ -1071,11 +1205,41 @@ bkill 1005`;
     select.value = selected;
   }
 
+  function renderAnsysUpload(project) {
+    const layout = $("uploadLayout");
+    if (project) layout.checked = project.layout;
+    layout.disabled = Boolean(project?.detectedLayout || project?.checking);
+    $("aedbRow").classList.toggle("hidden", !layout.checked);
+    $("openAedbBtn").disabled = $("uploadAedbInput").disabled = !layout.checked || !project || project.checking;
+    const db = project?.aedb;
+    $("openAedbBtn").textContent = db ? "更换 .aedb 文件夹…" : "选择 .aedb 文件夹…";
+    const expected = project?.name.replace(/\.aedt$/i, ".aedb");
+    $("uploadSummary").textContent = !project ? "选择单个 .aedt 作为入口，同目录的其他文件不会上传。"
+      : project.checking ? "正在本机识别工程类型…"
+      : (project.detectedLayout ? "已识别 3D Layout" : "入口主文件") + " · " + fmtBytes(project.size);
+    $("aedbSummary").textContent = !project ? "请先选择 .aedt 文件。"
+      : !db ? `请选择配套的 ${expected} 文件夹（含 edb.def）。`
+      : `${db.name} · ${db.files.length} 个文件 · ${fmtBytes(db.size)}`
+        + (db.name.toLowerCase() === expected.toLowerCase() ? "" : " · 名称与工程不同，请核对关联。");
+  }
+
   function setUpload(project) {
     state.upload = project;
+    const ansys = state.selectedSolver === "ansys";
+    $("openBrowseBtn").textContent = ansys ? "选择 .aedt 文件…" : "浏览目录…";
+    $("openZipBtn").classList.toggle("hidden", ansys);
+    $("openZipBtn").disabled = $("uploadZipInput").disabled = $("uploadFolderInput").disabled = ansys;
+    $("uploadAedtInput").disabled = !ansys;
+    $("ansysUploadOptions").classList.toggle("hidden", !ansys);
+    if (!project) $("uploadLayout").checked = false;
+    if (!ansys) {
+      $("uploadAedbInput").disabled = true;
+      $("aedbSummary").textContent = "";
+    }
     $("uploadName").textContent = project?.name || "选择本机工程";
     $("uploadName").title = project?.name || "";
-    $("uploadSummary").textContent = !project ? "提交时上传整个文件夹及其子目录，或选择 ZIP 压缩包。"
+    if (ansys) renderAnsysUpload(project);
+    else $("uploadSummary").textContent = !project ? "提交时上传整个文件夹及其子目录，或选择 ZIP 压缩包。"
       : project.archive ? "ZIP 压缩包 · " + fmtBytes(project.size)
       : `${project.files.length} 个文件 · ${fmtBytes(project.size)} · 含子目录`;
     $("clearUploadBtn").classList.toggle("hidden", !project);
@@ -1084,14 +1248,29 @@ bkill 1005`;
     updateCliPreview();
   }
 
-  function chooseUpload(input) {
+  async function chooseUpload(input) {
     // Keep the previous selection on cancel. A fresh input also permits
     // picking the same folder again after editing its contents on disk.
     const files = state.user && !$("submitModal").classList.contains("hidden") ? Array.from(input.files) : [];
     input.value = "";
-    if (!files.length) return;
+    if (!files.length || input.disabled) return;
     try {
-      if (input.id === "uploadFolderInput") {
+      if (input.id === "uploadAedtInput") {
+        const project = ProjectUpload.aedt(files);
+        project.layout = $("uploadLayout").checked && !state.upload?.detectedLayout;
+        project.checking = true;
+        setUpload(project);
+        const detected = await ProjectUpload.isLayout(project.aedt).catch(() => null);
+        // Closing the dialog, signing out or replacing the file invalidates this read.
+        if (state.upload !== project) return;
+        if (detected === null) throw new Error("无法读取 .aedt 文件，请重新选择。");
+        project.checking = false;
+        project.detectedLayout = detected;
+        project.layout ||= detected;
+        setUpload(project);
+      } else if (input.id === "uploadAedbInput") {
+        setUpload({ ...state.upload, aedb: ProjectUpload.aedb(files) });
+      } else if (input.id === "uploadFolderInput") {
         setUpload(ProjectUpload.folder(files));
       } else {
         const archive = files[0];
@@ -1099,7 +1278,7 @@ bkill 1005`;
         setUpload({ archive, name: archive.name, size: archive.size });
       }
     } catch (err) {
-      setUpload(null);
+      setUpload(input.id === "uploadAedbInput" ? { ...state.upload, aedb: null } : null);
       $("uploadProblem").textContent = err.message;
       $("uploadProblem").classList.remove("hidden");
     }
@@ -1122,7 +1301,19 @@ bkill 1005`;
     if (!current.user || $("confirmSubmitBtn").disabled) return;
     const errEl = $("submitErrorBanner");
     errEl.classList.add("hidden");
-    if (state.submitMode === "upload" && (!state.upload || !uploadEntry())) {
+    if (state.submitMode === "upload" && state.selectedSolver === "ansys") {
+      const project = state.upload;
+      if (!project?.aedt || project.checking || (project.layout && !project.aedb)) {
+        const problem = $("uploadProblem");
+        if (problem.classList.contains("hidden")) {
+          problem.textContent = !project?.aedt ? "请先选择一个 .aedt 工程文件。"
+            : project.checking ? "正在识别工程类型，请稍后提交。" : "3D Layout 需要选择配套的 .aedb 文件夹。";
+          problem.classList.remove("hidden");
+        }
+        $(project?.aedt && !project.checking ? "openAedbBtn" : "openBrowseBtn").focus();
+        return;
+      }
+    } else if (state.submitMode === "upload" && (!state.upload || !uploadEntry())) {
       const manual = $("uploadEntrySelect").hidden;
       const problem = $("uploadProblem");
       if (state.upload || problem.classList.contains("hidden")) {
@@ -1136,6 +1327,12 @@ bkill 1005`;
 
     try {
       if (state.selectedSolver === "custom" && !canSelectCustom()) throw new Error("当前账号无权提交自定义作业。");
+      const tmpIssue = syncWorkspaceSelects();
+      if (tmpIssue) throw new Error(tmpIssue);
+      if ([$("subMasterRoot"), $("subWorkerRoot")].some(sel => sel.selectedOptions[0]?.disabled)) {
+        throw new Error("所选工作目录已不可用，请重新选择目录或执行节点。");
+      }
+      const masterRoot = $("subMasterRoot").value;
       const cores = $("subCores").valueAsNumber;
       const ram = $("subRam").valueAsNumber;
       if (!Number.isInteger(cores) || !$("subCores").checkValidity()) throw new Error("请填写有效的 CPU 核数。");
@@ -1160,7 +1357,7 @@ bkill 1005`;
         const operatorDir = $("subOperatorDir").value.trim();
         const entryFile = $("subEntryFilePath").value.trim();
         if (!operatorDir || !entryFile) throw new Error("请填写操作机仿真工程目录与入口主文件名。");
-        res = await JQApi.submitPath({ ...params, operator_dir: operatorDir, entry_file: entryFile });
+        res = await JQApi.submitPath({ ...params, master_root: masterRoot, operator_dir: operatorDir, entry_file: entryFile });
       } else {
         const fd = new FormData();
         for (const [field, value] of Object.entries(params)) fd.append(field, String(value));
@@ -1168,7 +1365,7 @@ bkill 1005`;
         fd.append("entry_file", uploadEntry());
 
         ProjectUpload.appendFiles(fd, state.upload);
-        res = await JQApi.submitUpload(fd);
+        res = await JQApi.submitUpload(fd, masterRoot);
       }
 
       if (state !== current) return;
@@ -1177,7 +1374,10 @@ bkill 1005`;
       await refreshAll();
       if (state === current) openJobDrawer(res.job.job_id);
     } catch (err) {
-      if (state === current) setAlert("submitErrorBanner", err.message);
+      if (state === current) {
+        setAlert("submitErrorBanner", err.message);
+        errEl.scrollIntoView({ block: "nearest" });
+      }
     } finally {
       if (state === current) {
         $("confirmSubmitBtn").disabled = false;
@@ -1492,7 +1692,7 @@ bkill 1005`;
     state.drawerPreviewFile = "";
     for (const id of [
       "drawerJobIdTag", "drawerJobTitle", "drawerStatusBadge", "drawerJobSub", "drawerOperatorDir",
-      "drawerReturnStatus", "drawerCleanupStatus", "drawerCleanupDetail", "drawerTerminal", "drawerFilesList",
+      "drawerWorkDir", "drawerReturnStatus", "drawerCleanupStatus", "drawerCleanupDetail", "drawerTerminal", "drawerFilesList",
       "previewFileName", "previewFileContent", "solveStage", "solveScope", "solveSource", "solveMetrics", "solveNote",
       "dispatchReason", "resourceSummary", "resourceGrid", "resourceNote", "drawerFileCount", "issueCount",
     ]) $(id).replaceChildren();
@@ -1602,6 +1802,11 @@ bkill 1005`;
       if (st === "STAGE_OUT") steps[3].classList.add("active");
 
       $("drawerOperatorDir").textContent = job.operator_dir || "浏览器远程上传工作区";
+      const sep = job.master_dir?.includes("\\") ? "\\" : "/";
+      $("drawerWorkDir").textContent = job.master_dir
+        ? "主控 " + job.master_dir + sep + job.job_id + "\n节点 " + (job.worker_root || "自动选盘")
+          + (job.work_dir ? "\n工作子目录 " + job.work_dir : "")
+        : "";
       $("drawerReturnStatus").textContent = `回传状态: ${job.return_status}` + (job.returned_at ? ` @ ${fmtTime(job.returned_at)}` : "");
       if (job.cleanup_verified) {
         $("drawerCleanupStatus").innerHTML = `<span style="color:var(--emerald)">已验证零残留（算力节点临时目录彻底删除）</span>`;
@@ -1924,19 +2129,44 @@ bkill 1005`;
     });
 
     $("openBrowseBtn").addEventListener("click", () => {
+      if (state.selectedSolver === "ansys") return $("uploadAedtInput").click();
       const picker = $("uploadFolderInput");
       if (!("webkitdirectory" in picker)) return toast("此浏览器不支持文件夹选择，请改用 ZIP 上传。", true);
       picker.click();
     });
     $("openZipBtn").addEventListener("click", () => $("uploadZipInput").click());
-    $("uploadFolderInput").addEventListener("change", (e) => chooseUpload(e.target));
-    $("uploadZipInput").addEventListener("change", (e) => chooseUpload(e.target));
+    $("uploadLayout").addEventListener("change", (e) => {
+      if (state.upload?.aedt) setUpload({ ...state.upload, layout: e.target.checked, aedb: null });
+      else {
+        renderAnsysUpload(null);
+        updateCliPreview();
+      }
+    });
+    $("openAedbBtn").addEventListener("click", () => {
+      const picker = $("uploadAedbInput");
+      if (!("webkitdirectory" in picker)) return toast("此浏览器不支持文件夹选择，请改用 bsub --aedb。", true);
+      picker.click();
+    });
+    for (const id of ["uploadFolderInput", "uploadZipInput", "uploadAedtInput", "uploadAedbInput"]) {
+      $(id).addEventListener("change", (e) => chooseUpload(e.target));
+    }
     $("clearUploadBtn").addEventListener("click", () => setUpload(null));
     $("modeUploadPane").addEventListener("input", () => {
       if (uploadEntry()) $("uploadProblem").classList.add("hidden");
     });
-    $("subTargetHost").addEventListener("change", () => { $("subPreferHost").checked = false; });
+    $("subTargetHost").addEventListener("change", () => {
+      $("subPreferHost").checked = false;
+      syncWorkspaceSelects();
+    });
+    for (const id of ["subMasterRoot", "subWorkerRoot"]) {
+      $(id).addEventListener("change", e => {
+        showDiskSpace(e.target);
+        syncWorkspaceSelects();
+      });
+    }
+    $("subSolverMode").addEventListener("change", syncWorkspaceSelects);
     ["subCores", "subRam", "subQueue", "subTargetHost", "subPreferHost", "subSolverMode", "subSolverVersion",
+      "subMasterRoot", "subWorkerRoot", "subWorkDir",
       "subOperatorDir", "subEntryFilePath", "subEntryFileUpload", "uploadEntrySelect", "subExtraArgs"].forEach((id) => {
       $(id).addEventListener("input", updateCliPreview);
       $(id).addEventListener("change", updateCliPreview);

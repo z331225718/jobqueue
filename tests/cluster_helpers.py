@@ -25,6 +25,6 @@ def configure_master(monkeypatch, workers=(), *, legacy=False, register=False, c
     monkeypatch.setenv("JOBQUEUE_ALLOW_LEGACY_WORKERS", str(int(legacy)))
     monkeypatch.setenv("JOBQUEUE_ALLOW_REGISTRATION", str(int(register)))
     monkeypatch.setenv("JOBQUEUE_ALLOW_CUSTOM", str(int(custom)))
-    for key in ("JOBQUEUE_PROJECT_ROOT", "JOBQUEUE_SECURE_COOKIE", "JOBQUEUE_PUBLIC_URL",
+    for key in ("JOBQUEUE_STAGING_ROOTS", "JOBQUEUE_SCRATCH_ROOTS", "JOBQUEUE_PROJECT_ROOT", "JOBQUEUE_SECURE_COOKIE", "JOBQUEUE_PUBLIC_URL",
                 "JOBQUEUE_LICENSE_LIMITS", "JOBQUEUE_RAM_RESERVE_GB"):
         monkeypatch.delenv(key, raising=False)

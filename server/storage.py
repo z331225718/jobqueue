@@ -204,11 +204,22 @@ def _open_zip(path: Path) -> Iterator[zipfile.ZipFile]:
     path = _absolute_path(path)
     _check_directory(path.parent)
     expected = stat_without_links(path)
-    with _open_regular_file(path, expected) as source, _BoundedZipReader(source) as stream:
-        if os.fstat(stream.fileno()).st_size > MAX_ARCHIVE_BYTES:
-            raise ValueError(f"ZIP file exceeds the {MAX_ARCHIVE_BYTES}-byte archive limit.")
+    with _open_regular_file(path, expected) as source, _open_zip_stream(source) as archive:
+        yield archive
+
+
+@contextmanager
+def _open_zip_stream(source: BinaryIO) -> Iterator[zipfile.ZipFile]:
+    """Validate an already-open upload without copying it into another temporary ZIP."""
+    if source.seek(0, os.SEEK_END) > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"ZIP file exceeds the {MAX_ARCHIVE_BYTES}-byte archive limit.")
+    source.seek(0)
+    stream = _BoundedZipReader(source)
+    try:
         with zipfile.ZipFile(stream) as archive:
             yield archive
+    finally:
+        stream.detach()  # The caller owns the underlying file.
 
 
 def _zip_member_path(info: zipfile.ZipInfo) -> tuple[str, bool]:
@@ -388,6 +399,40 @@ def pack_directory_to_zip(src_dir: Path, dst_zip: Path, *, exclude_dir: Path | N
     return _pack_streams_to_zip(_project_files(src_root, exclude_dir), destination)
 
 
+def pack_aedt_to_zip(
+    src_dir: Path, entry: str, dst_zip: Path, *, aedb: str | None = None, exclude_dir: Path | None = None,
+) -> dict[str, dict[str, object]]:
+    """Pack a single AEDT project and, for 3D Layout, its selected sibling database."""
+    root = validate_operator_path(src_dir)
+    if normalize_relative_path(entry) != entry or "/" in entry or Path(entry).suffix.lower() != ".aedt":
+        raise ValueError("Select a single .aedt file in the project directory.")
+    project = root / entry
+    destination = _absolute_path(dst_zip)
+    if destination.is_relative_to(root) or destination.resolve().is_relative_to(root):
+        raise ValueError("ZIP output cannot be inside the source directory.")
+
+    def sources() -> Iterator[tuple[str, AbstractContextManager[BinaryIO]]]:
+        yield entry, _open_regular_file(project, stat_without_links(project))
+        if aedb is None:
+            return
+        if normalize_relative_path(aedb) != aedb or "/" in aedb or Path(aedb).suffix.lower() != ".aedb":
+            raise ValueError("Select a .aedb folder in the project directory.")
+        database = validate_operator_path(root / aedb)
+        if exclude_dir and database.is_relative_to(exclude_dir):
+            raise ValueError("Database points to a CLI credential directory.")
+        has_definition = False
+        for index, (rel, stream) in enumerate(_project_files(database, exclude_dir), start=1):
+            if index >= MAX_ARCHIVE_ENTRIES:
+                raise ValueError(f"Project exceeds the {MAX_ARCHIVE_ENTRIES} archive entry limit.")
+            if rel.lower() == "edb.def":
+                has_definition = True
+            yield f"{aedb}/{rel}", stream
+        if not has_definition:
+            raise ValueError("The selected .aedb folder must contain edb.def.")
+
+    return _pack_streams_to_zip(sources(), destination)
+
+
 def _uploaded_paths(paths: Iterable[str]) -> Iterator[str]:
     """Strip a common directory wrapper added by a browser folder upload."""
     names = list(paths)
@@ -425,9 +470,10 @@ def pack_uploaded_files_to_zip(
     return _pack_upload_items(items, dst_zip)
 
 
-def sanitize_uploaded_zip_and_manifest(raw_zip_path: Path, dst_zip: Path) -> dict[str, dict[str, object]]:
+def sanitize_uploaded_zip_and_manifest(raw_zip_path: Path | BinaryIO, dst_zip: Path) -> dict[str, dict[str, object]]:
     """Validate ZIP entries before streaming file contents into an input package."""
-    with _open_zip(raw_zip_path) as archive:
+    reader = _open_zip(raw_zip_path) if isinstance(raw_zip_path, (str, os.PathLike)) else _open_zip_stream(raw_zip_path)
+    with reader as archive:
         items = [(rel, _read_zip_member(archive, info)) for rel, info in _inspect_zip(archive)]
         return _pack_upload_items(items, dst_zip)
 

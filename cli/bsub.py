@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
-import ipaddress
 import json
 import os
 import socket
@@ -58,15 +57,10 @@ def normalize_server_url(value: str) -> str:
     ):
         raise ValueError("--server must be an HTTP or HTTPS URL without credentials, query, or fragment")
     host = url.hostname
-    if url.scheme == "http" and host != "localhost":
-        try:
-            is_loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            is_loopback = False
-        if not is_loopback:
-            raise ValueError("Use HTTPS for a non-loopback Master URL")
     host = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
     port = url.port
+    if port == 0:
+        raise ValueError("Invalid Master port")
     default_port = 443 if url.scheme == "https" else 80
     authority = f"{host}:{port}" if port is not None and port != default_port else host
     return urllib.parse.urlunsplit((url.scheme, authority, url.path.rstrip("/"), "", ""))
@@ -279,7 +273,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="jobqueue_cli_in_") as directory:
         tmp_zip = Path(directory) / "input.zip"
-        file_count = len(storage.pack_directory_to_zip(proj_dir, tmp_zip, exclude_dir=credential_dir))
+        if args.aedt_only or args.aedb is not None:
+            if args.solver != "ansys":
+                raise ValueError("--aedt-only and --aedb require --solver ansys.")
+            file_count = len(storage.pack_aedt_to_zip(
+                proj_dir, args.entry, tmp_zip, aedb=args.aedb, exclude_dir=credential_dir,
+            ))
+        else:
+            file_count = len(storage.pack_directory_to_zip(proj_dir, tmp_zip, exclude_dir=credential_dir))
         fields = {
             "job_name": job_name,
             "submit_user": submit_user,
@@ -294,11 +295,16 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "req_cores": str(args.cores),
             "req_ram_gb": str(args.mem),
             "target_host": args.host,
+            "worker_root": args.worker_root,
+            "work_dir": args.work_dir,
             "preferred_host": args.preferred_host,
             "solver_version": args.solver_version,
             "return_mode": args.return_mode,
         }
-        res = upload_multipart(f"{server}/api/jobs/submit_upload", fields, "archive", tmp_zip, token=token)
+        url = f"{server}/api/jobs/submit_upload"
+        if args.master_root:
+            url += "?" + urllib.parse.urlencode({"master_root": args.master_root})
+        res = upload_multipart(url, fields, "archive", tmp_zip, token=token)
 
     job = res["job"]
     jid = int(job["job_id"])
@@ -372,7 +378,11 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 def cmd_hosts(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
     token = resolve_api_token(server, args.token)
-    workers = http_json("GET", f"{server}/api/workers", token=token).get("workers", [])
+    overview = http_json("GET", f"{server}/api/overview", token=token)
+    for item in overview.get("master_roots", []):
+        kind = " [system disk]" if item.get("is_system") else ""
+        print(f"Master: {item['root']} ({item['free_gb']:.1f} GB free){kind}")
+    workers = overview.get("workers", [])
     if not workers:
         print("No compute workers registered.")
         return 0
@@ -388,6 +398,9 @@ def cmd_hosts(args: argparse.Namespace) -> int:
             f"{w['hostname']:<20} {w['ip_address']:<16} {w['status']:<9} {cores_str:<10} "
             f"{ram_str:<14} {w.get('cleaned_jobs_count', 0):<8} {solvers_str}"
         )
+        for root, free in w.get("scratch_roots", {}).items():
+            verified = root in w.get("ansys_tmp_roots", [])
+            print(f"    Worker: {root} ({free:.1f} GB free)  ANSYS TMP: {'verified' if verified else 'unavailable'}")
     return 0
 
 
@@ -441,7 +454,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub = sub.add_parser("submit", help="Submit simulation job (LSF bsub)")
     p_sub.add_argument("-s", "--solver", required=True, choices=["ansys", "sigrity", "ads", "hspice", "custom"])
     p_sub.add_argument("-d", "--dir", default=".", help="Operator simulation project directory")
+    p_sub.add_argument("--master-root", default="", help="Master storage root listed by bhosts")
+    p_sub.add_argument("--worker-root", default="", help="Worker scratch root listed by bhosts")
+    p_sub.add_argument("--work-dir", default="", help="Relative work subdirectory, e.g. project/run1")
     p_sub.add_argument("-e", "--entry", required=True, help="Entry netlist/project file relative to -d")
+    inputs = p_sub.add_mutually_exclusive_group()
+    inputs.add_argument("--aedt-only", action="store_true", help="Upload only the ANSYS .aedt entry in -d")
+    inputs.add_argument("--aedb", metavar="FOLDER", help="Upload only the .aedt entry and this sibling .aedb folder for 3D Layout")
     p_sub.add_argument("-q", "--queue", default="normal", choices=["high", "normal", "batch"])
     p_sub.add_argument("-n", "--cores", type=int, default=2, help="Requested CPU cores")
     p_sub.add_argument("-M", "--mem", type=float, default=4.0, help="Requested RAM in GB")

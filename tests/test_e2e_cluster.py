@@ -273,7 +273,8 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
             base_url,
         ],
         capture_output=True,
-        text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        encoding="utf-8",
         timeout=15,
     )
     assert login_cmd.returncode == 0, login_cmd.stderr + login_cmd.stdout
@@ -292,6 +293,9 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
             str(remote_op_dir),
             "-e",
             "channel_top.sp",
+            "--master-root", str(tmp_root / "master_data" / "staging"),
+            "--worker-root", str(worker_scratch),
+            "--work-dir", "signal/第1轮",
             "-n",
             "2",
             "--mode",
@@ -300,7 +304,8 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
             "--purge-staging",
         ],
         capture_output=True,
-        text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        encoding="utf-8",
         timeout=40,
     )
     assert res.returncode == 0, res.stderr + res.stdout
@@ -312,7 +317,8 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
     jobs_cmd = subprocess.run(
         [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "jobs", "--server", base_url, "--token", admin_token],
         capture_output=True,
-        text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        encoding="utf-8",
         timeout=15,
     )
     assert jobs_cmd.returncode == 0 and "CLEAN" in jobs_cmd.stdout
@@ -320,10 +326,15 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
     hosts_cmd = subprocess.run(
         [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "hosts", "--server", base_url, "--token", admin_token],
         capture_output=True,
-        text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        encoding="utf-8",
         timeout=15,
     )
     assert hosts_cmd.returncode == 0 and "ONLINE" in hosts_cmd.stdout
+    assert str(worker_scratch) in hosts_cmd.stdout
+    assert str(tmp_root / "master_data" / "staging") in hosts_cmd.stdout
+    work_item, = (tmp_root / "master_data" / "staging").glob("u*/signal/第1轮/*")
+    assert not list(work_item.iterdir())
 
     assert list(worker_scratch.iterdir()) == []
 
