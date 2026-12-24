@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
+import ipaddress
 import json
 import os
 import socket
@@ -15,46 +17,106 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Any
 
-SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# The downloaded kit ships the same standard-library archive code next to
+# this script. A source checkout stores it in the repository's server package.
+if __name__ == "__main__" and not (Path(__file__).parent / "server" / "storage.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from server import storage
+
+DEFAULT_SERVER = "http://127.0.0.1:8000"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Do not forward a Master's bearer token to a different endpoint.
+        return None
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def cli_config_dir() -> Path:
+    override = os.environ.get("JOBQUEUE_CLI_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        profile = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+        return profile / "JobQueue" / "cli"
+    return Path.home() / ".config" / "jobqueue"
+
+
+def normalize_server_url(value: str) -> str:
+    value = value.strip()
+    url = urllib.parse.urlsplit(value)
+    if (
+        url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+        or url.query or url.fragment or "\\" in value or any(ord(char) <= 32 for char in value)
+    ):
+        raise ValueError("--server must be an HTTP or HTTPS URL without credentials, query, or fragment")
+    host = url.hostname
+    if url.scheme == "http" and host != "localhost":
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
+            raise ValueError("Use HTTPS for a non-loopback Master URL")
+    host = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
+    port = url.port
+    default_port = 443 if url.scheme == "https" else 80
+    authority = f"{host}:{port}" if port is not None and port != default_port else host
+    return urllib.parse.urlunsplit((url.scheme, authority, url.path.rstrip("/"), "", ""))
 
 
 def resolve_server_url(cli_arg: str = "") -> str:
-    if cli_arg:
-        return cli_arg.rstrip("/")
-    env_url = os.environ.get("JOBQUEUE_SERVER", "").strip()
-    if env_url:
-        return env_url.rstrip("/")
-    cfg_file = Path(__file__).resolve().parent / "cli_config.json"
-    if cfg_file.exists():
+    chosen = cli_arg.strip() or os.environ.get("JOBQUEUE_SERVER", "").strip()
+    if not chosen:
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if data.get("server_url"):
-                return str(data["server_url"]).rstrip("/")
-        except Exception:
-            pass
-    return "http://127.0.0.1:8000"
+            chosen = (cli_config_dir() / "default-server").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            chosen = DEFAULT_SERVER
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(f"Could not read the saved Master URL: {exc}") from exc
+    return normalize_server_url(chosen)
 
 
-def resolve_api_token(cli_arg: str = "") -> str:
-    if cli_arg:
-        return cli_arg.strip()
-    env_tok = os.environ.get("JOBQUEUE_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
-    cfg_file = Path(__file__).resolve().parent / "cli_config.json"
-    if cfg_file.exists():
-        try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if data.get("api_token"):
-                return str(data["api_token"]).strip()
-        except Exception:
-            pass
-    return ""
+def credential_path(directory: Path, server: str) -> Path:
+    server_key = hashlib.sha256(server.encode("utf-8")).hexdigest()
+    return directory / f"server-{server_key}.json"
+
+
+def resolve_api_token(server: str, cli_arg: str = "") -> str:
+    explicit_token = cli_arg.strip() or os.environ.get("JOBQUEUE_TOKEN", "").strip()
+    if explicit_token:
+        return explicit_token
+    try:
+        data = json.loads(credential_path(cli_config_dir(), server).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read the saved API token for {server}: {exc}") from exc
+    if isinstance(data, dict) and data.get("server_url") == server:
+        token = data.get("api_token")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+    raise RuntimeError(f"No saved API token for {server}. Run python bsub.py login --server {server}.")
+
+
+def write_cli_file(path: Path, contents: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            temporary_path = Path(tmp.name)
+            tmp.write(contents)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def http_json(
@@ -64,7 +126,7 @@ def http_json(
     token: str = "",
 ) -> dict[str, Any]:
     data = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "X-JQ-Client": "cli"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if payload is not None:
@@ -104,20 +166,28 @@ def upload_multipart(
             f"Content-Type: application/zip\r\n\r\n"
         ).encode("utf-8")
     )
-    parts.append(file_path.read_bytes())
-    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
+    closing = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    file_size = file_path.stat().st_size
+    if file_size > storage.MAX_ARCHIVE_BYTES:
+        raise ValueError("Project ZIP exceeds the upload limit")
+
+    def body():
+        yield from parts
+        with file_path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+        yield closing
 
     headers = {
         "Content-Type": f"multipart/form-data; boundary={boundary}",
-        "Content-Length": str(len(body)),
+        "Content-Length": str(sum(map(len, parts)) + file_size + len(closing)),
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(
         url,
-        data=body,
+        data=body(),
         headers=headers,
         method="POST",
     )
@@ -137,45 +207,27 @@ def download_and_extract_result(
     purge_staging: bool = True,
     token: str = "",
 ) -> list[str]:
-    target_dir = target_dir.resolve()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    tmp_zip = Path(tempfile.gettempdir()) / f"jobqueue_cli_res_{job_id}_{uuid.uuid4().hex[:6]}.zip"
-    extracted: list[str] = []
-    try:
+    target_dir = storage.validate_operator_path(target_dir, allow_create=True)
+    credentials = cli_config_dir().resolve()
+    if target_dir.is_relative_to(credentials) or credentials.is_relative_to(target_dir):
+        raise ValueError("Use a separate project directory for results and CLI credentials")
+    with tempfile.TemporaryDirectory(prefix="jobqueue_cli_res_") as directory:
+        tmp_zip = Path(directory) / "result.zip"
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         req = urllib.request.Request(f"{server}/api/jobs/{job_id}/result.zip", headers=headers, method="GET")
-        with _DIRECT_OPENER.open(req, timeout=180.0) as resp, tmp_zip.open("wb") as dst:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
+        with _DIRECT_OPENER.open(req, timeout=180.0) as resp, tmp_zip.open("xb") as dst:
+            while chunk := resp.read(65536):
+                if dst.tell() + len(chunk) > storage.MAX_ARCHIVE_BYTES:
+                    raise ValueError("Result ZIP exceeds the download limit")
                 dst.write(chunk)
-
-        with zipfile.ZipFile(tmp_zip, "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename.replace("\\", "/").lstrip("/")
-                parts = [p for p in rel.split("/") if p not in ("", ".")]
-                if not parts or any(p == ".." for p in parts):
-                    continue
-                out_path = (target_dir / "/".join(parts)).resolve()
-                if not out_path.is_relative_to(target_dir):
-                    continue
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, out_path.open("wb") as dst:
-                    dst.write(src.read())
-                extracted.append("/".join(parts))
-
+        extracted = storage.inspect_and_extract_zip_safely(tmp_zip, target_dir)
         http_json(
             "POST",
             f"{server}/api/jobs/{job_id}/ack_return",
             {"return_status": "PULLED_BY_CLI", "purge_staging": purge_staging},
             token=token,
         )
-    finally:
-        tmp_zip.unlink(missing_ok=True)
-    return extracted
+    return [str(item["path"]) for item in extracted]
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -184,20 +236,28 @@ def cmd_login(args: argparse.Namespace) -> int:
     password = args.password if args.password is not None else getpass.getpass("Password: ")
     res = http_json("POST", f"{server}/api/auth/login", {"username": username, "password": password})
     user = res["user"]
-    api_token = user["api_token"]
-    cfg_file = Path(__file__).resolve().parent / "cli_config.json"
-    cfg_file.write_text(
-        json.dumps({"server_url": server, "api_token": api_token, "username": user["username"]}, indent=2),
-        encoding="utf-8",
-    )
+    api_token = user.get("api_token")
+    if not isinstance(api_token, str) or not api_token.strip():
+        raise RuntimeError("The Master did not return a CLI token")
+    directory = cli_config_dir()
+    cfg_file = credential_path(directory, server)
+    try:
+        write_cli_file(
+            cfg_file,
+            json.dumps({"server_url": server, "api_token": api_token, "username": user["username"]}, indent=2),
+        )
+        write_cli_file(directory / "default-server", server + "\n")
+    except OSError as exc:
+        raise RuntimeError(f"Could not save CLI credentials for {server}: {exc}") from exc
     print(f"Logged in as {user['username']} ({user['role']}). API token saved to {cfg_file}")
     return 0
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
-    proj_dir = Path(args.dir).expanduser().resolve()
+    token = resolve_api_token(server, args.token)
+    proj_dir = Path(os.path.abspath(Path(args.dir).expanduser()))
+    credential_dir = cli_config_dir().resolve()
     if not proj_dir.is_dir():
         print(f"[ERROR] Project directory not found: {proj_dir}", file=sys.stderr)
         return 2
@@ -209,26 +269,17 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if args.solver != "custom" and not entry_path.exists():
         print(f"[ERROR] Entry file not found: {entry_path}", file=sys.stderr)
         return 2
+    if proj_dir.is_relative_to(credential_dir) or entry_path.is_relative_to(credential_dir) or entry_path.name.lower() == "cli_config.json":
+        print("[ERROR] The project or entry points to a CLI credential location", file=sys.stderr)
+        return 2
 
     submit_user = args.user or getpass.getuser()
     operator_host = socket.gethostname()
     job_name = args.name or f"{args.solver}_{Path(args.entry).stem}"
 
-    tmp_zip = Path(tempfile.gettempdir()) / f"jobqueue_cli_in_{uuid.uuid4().hex[:8]}.zip"
-    try:
-        file_count = 0
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for dirpath, dirnames, filenames in os.walk(proj_dir):
-                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-                for fname in sorted(filenames):
-                    low = fname.lower()
-                    if fname.startswith("_jobqueue_") or low == "_aedt_batch.log" or low.endswith((".lock", ".lck", ".aedt.q")):
-                        continue
-                    fp = Path(dirpath) / fname
-                    rel = fp.relative_to(proj_dir).as_posix()
-                    zf.write(fp, arcname=rel)
-                    file_count += 1
-
+    with tempfile.TemporaryDirectory(prefix="jobqueue_cli_in_") as directory:
+        tmp_zip = Path(directory) / "input.zip"
+        file_count = len(storage.pack_directory_to_zip(proj_dir, tmp_zip, exclude_dir=credential_dir))
         fields = {
             "job_name": job_name,
             "submit_user": submit_user,
@@ -248,8 +299,6 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "return_mode": args.return_mode,
         }
         res = upload_multipart(f"{server}/api/jobs/submit_upload", fields, "archive", tmp_zip, token=token)
-    finally:
-        tmp_zip.unlink(missing_ok=True)
 
     job = res["job"]
     jid = int(job["job_id"])
@@ -294,8 +343,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 def cmd_jobs(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
-    params = {}
+    token = resolve_api_token(server, args.token)
+    params = {"summary": "1"}
     if args.user:
         params["submit_user"] = args.user
     if args.status:
@@ -322,7 +371,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 
 def cmd_hosts(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
+    token = resolve_api_token(server, args.token)
     workers = http_json("GET", f"{server}/api/workers", token=token).get("workers", [])
     if not workers:
         print("No compute workers registered.")
@@ -344,7 +393,7 @@ def cmd_hosts(args: argparse.Namespace) -> int:
 
 def cmd_kill(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
+    token = resolve_api_token(server, args.token)
     res = http_json("POST", f"{server}/api/jobs/{args.job_id}/cancel", {}, token=token)
     j = res["job"]
     print(f"Job <{j['job_id']}> kill signal processed (status={j['status']}, cancel_requested={j['cancel_requested']}).")
@@ -353,7 +402,7 @@ def cmd_kill(args: argparse.Namespace) -> int:
 
 def cmd_peek(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
+    token = resolve_api_token(server, args.token)
     last_id = 0
     while True:
         res = http_json("GET", f"{server}/api/jobs/{args.job_id}/logs?after_id={last_id}", token=token)
@@ -368,8 +417,8 @@ def cmd_peek(args: argparse.Namespace) -> int:
 
 def cmd_pull(args: argparse.Namespace) -> int:
     server = resolve_server_url(args.server)
-    token = resolve_api_token(args.token)
-    target = Path(args.dir).expanduser().resolve()
+    token = resolve_api_token(server, args.token)
+    target = Path(os.path.abspath(Path(args.dir).expanduser()))
     extracted = download_and_extract_result(server, args.job_id, target, purge_staging=args.purge_staging, token=token)
     print(f"Job <{args.job_id}>: unpacked {len(extracted)} file(s) into {target}")
     for rel in extracted:
@@ -382,7 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # login
-    p_login = sub.add_parser("login", help="Authenticate and save API token to cli_config.json")
+    p_login = sub.add_parser("login", help="Authenticate and save a token for this OS user and Master URL")
     p_login.add_argument("-u", "--user", default="", help="Username")
     p_login.add_argument("-p", "--password", default=None, help="Password (prompts if omitted)")
     p_login.add_argument("--server", default="", help="Master URL")

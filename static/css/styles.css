@@ -844,9 +844,18 @@ html, body {
 .text-right { text-align: right; }
 
 .job-id { font-family: var(--font-mono); font-weight: 700; color: var(--brand); }
+.job-time { display: inline-block; font: 12px/1.5 var(--font-mono); white-space: nowrap; }
+.job-time span { display: block; font-size: 11px; color: var(--text-muted); }
 .job-title { font-weight: 600; }
 .job-sub { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-reason { font-size: 11px; color: var(--amber); margin-top: 3px; }
+.jobs-table :is(th, td) { padding-inline: 10px; }
+.jobs-table :is(.job-host, [data-job-actions]) { white-space: nowrap; }
+.jobs-table .job-title { overflow-wrap: anywhere; }
+.jobs-table .job-sub { max-width: clamp(120px, 11vw, 220px); }
+@media (max-width: 1500px) {
+  .jobs-table :is(th, td) { padding-inline: 7px; }
+}
 .empty-cell, .empty-box, .empty-mini { padding: 26px; text-align: center; color: var(--text-muted); }
 
 /* Onboarding & CLI Views */

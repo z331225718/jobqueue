@@ -86,6 +86,82 @@ def test_hfss_scopes_same_variant_to_design_and_retries_locks(tmp_path, monkeypa
     assert len(events) == 2
 
 
+def test_hfss_3d_sibling_files_emit_only_complete_aggregate_passes(tmp_path):
+    events = []
+    tracker = monitor(tmp_path, events)
+    design = tmp_path / "nested/model.aedtresults/Board.results"
+    design.mkdir(parents=True)
+    stream = "hfss:Board.results/DV7_S2_V9"
+    profile = design / "DV7_S2_V9.profile"
+    profile.write_text("Name='Initial Meshing'\nName='Adaptive Pass 1'\nName='Adaptive Pass 2'\n")
+    conv = design / "DV7_S2_V9.EMConvData"
+    conv.write_text(
+        "MaxPasses='12'\nConvTarget='0.015'\nIsConverged=false\n"
+        "$begin 'QuantityValues'\nPassNo=1\nIntrinsics=''\n"
+        "SolvedElements(5.0746e+04, 0.0)\n$end 'QuantityValues'\n"
+        "$begin 'QuantityValues'\nPassNo=2\nIntrinsics='Freq=60GHz'\n"
+        "SolvedElements(3.0e+04, 0.0)\nMaxMagDeltaS(0.721, 0)\n$end 'QuantityValues'\n"
+        "$begin 'QuantityValues'\nPassNo=2\nIntrinsics=''\n"
+        "SolvedElements(6.3199e+04, 0.0)\nMaxMagDeltaS(3.00719e-01, 0.0)\n"
+    )
+    (design / "other.profile").write_text("Name='Adaptive Pass 8'\n")
+    tracker.scan()
+    assert {s for s, _ in events} == {stream}
+    assert (stream, "[HFSS profile] Name='Initial Meshing'") in events
+    assert (stream, "[HFSS convergence] ConvTarget='0.015'") in events
+    assert [line for _, line in events if "c(pn=" in line] == ["[HFSS convergence] c(pn=1, t=50746)"]
+    assert not any("Pass 8" in line for _, line in events)
+    with conv.open("a") as f:
+        f.write("$end 'QuantityValues'\n")
+    tracker.scan()
+    assert events[-1] == (stream, "[HFSS convergence] c(pn=2, t=63199, dn=3.00719e-01)")
+    count = len(events)
+    tracker.scan(final=True)
+    assert len(events) == count
+
+
+def test_hfss_3d_reads_successful_pass_and_frequency_summaries_before_profile(tmp_path):
+    events = []
+    design = tmp_path / "nested/model.aedtresults/Board.results"
+    design.mkdir(parents=True)
+    header = "    VersionID HFSS2025\n    NumberFrequencies 1\n    Frequency 26350000000.000000\n"
+    summary = header + "    Success 1\n    NumTets 187935\n"
+    (design / "DV7_S4_SD1_V9.su").write_text(summary)
+    tracker = monitor(tmp_path, events)
+    (design / "DV7_S4_SD2_V9.su").write_text(summary)
+    (design / "DV7_S4_SD3_V9.su").write_text(header + "    Success 0\n    NumTets 222\n")
+    freq = design / "DV7_S8_V9_F17_SU.txt"
+    freq.write_text(header)
+    tracker.scan()
+    assert events == [("hfss:Board.results/DV7_S4_V9", "[HFSS convergence] c(pn=2, t=187935)")]
+    freq.write_text(summary)
+    tracker.scan()
+    assert events[-1] == ("hfss:Board.results/DV7_S8_V9", "[HFSS frequency] 26.35GHz")
+    (design / "DV7_S8_V9_F18_SU.txt").write_text(summary)
+    (design / "DV7_S8_V9_F19_SU.txt").write_text(summary.replace("26350000000.000000", "NaN"))
+    tracker.scan(final=True)
+    assert len(events) == 2
+
+
+def test_hfss_3d_reused_input_replays_only_the_new_sweep(tmp_path):
+    events = []
+    design = tmp_path / "nested/model.aedtresults/Board.results"
+    design.mkdir(parents=True)
+    profile = design / "DV7_S2_V9.profile"
+    sweep = ("Name='Frequency Sweep'\nName='Solution - Sweep1'\n"
+             "I(0, 'Interpolating HFSS Frequency Sweep')\n"
+             "ProfileItem('Basis Element # 1, Frequency: 1GHz')\n")
+    profile.write_text("Name='Adaptive Pass 1'\n" + sweep)
+    tracker = monitor(tmp_path, events)
+    tracker.scan()
+    assert not events
+    with profile.open("a") as f:
+        f.write(sweep)
+    tracker.scan()
+    tracker.scan(final=True)
+    assert [line for _, line in events] == ["[HFSS profile] " + line for line in sweep.splitlines()]
+
+
 def test_hfss_ignores_out_of_workspace_entry(tmp_path):
     events = []
     work = tmp_path / "work"

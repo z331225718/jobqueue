@@ -3,26 +3,43 @@
 from __future__ import annotations
 
 import re
+import tempfile
 import time
 from pathlib import Path
 
 from .config import DEMO_ROOT
+from .storage import normalize_relative_path, validate_operator_path, validate_path_under_root
 
 
 def _sanitize_name(raw: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "engineer").strip())
-    return cleaned or "engineer"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "engineer").strip())[:64].strip(".") or "engineer"
+    try:
+        return normalize_relative_path(cleaned)
+    except ValueError:
+        return f"_{cleaned}"
 
 
-def create_demo_project(solver: str, submit_user: str) -> tuple[Path, str, str, str]:
+def create_demo_project(
+    solver: str, submit_user: str, *, root: Path | None = None,
+) -> tuple[Path, str, str, str]:
     """Create a realistic input directory for the chosen solver and return (dir, entry_file, extra_args, job_name)."""
-    user_slug = _sanitize_name(submit_user)
-    ts = time.strftime("%H%M%S")
     solver_l = solver.lower().strip()
+    prefix = {
+        "hspice": "hspice_ddr5_dq",
+        "ansys": "ansys_pcie5_via",
+        "sigrity": "sigrity_vdd_pdn",
+        "ads": "ads_lna_28ghz",
+    }.get(solver_l)
+    if prefix is None:
+        raise ValueError(f"Unsupported demo solver: {solver}")
+
+    demo_root = validate_operator_path(root if root is not None else DEMO_ROOT, allow_create=True)
+    user_dir = validate_path_under_root(demo_root / _sanitize_name(submit_user), demo_root, allow_create=True)
+    ts = time.strftime("%H%M%S")
+    proj_dir = Path(tempfile.mkdtemp(dir=user_dir, prefix=f"{prefix}_{ts}_"))
 
     if solver_l == "hspice":
-        proj_dir = DEMO_ROOT / user_slug / f"hspice_ddr5_dq_{ts}"
-        (proj_dir / "models").mkdir(parents=True, exist_ok=True)
+        (proj_dir / "models").mkdir()
         (proj_dir / "models" / "tx_driver.inc").write_text(
             "* DDR5 DQ Driver IBIS-like behavioral macro\n"
             ".subckt ddr5_drv in out vdd vss\n"
@@ -48,8 +65,6 @@ def create_demo_project(solver: str, submit_user: str) -> tuple[Path, str, str, 
         return proj_dir, "ddr5_dq_channel.sp", "", f"DDR5_DQ_Eye_{ts}"
 
     if solver_l == "ansys":
-        proj_dir = DEMO_ROOT / user_slug / f"ansys_pcie5_via_{ts}"
-        proj_dir.mkdir(parents=True, exist_ok=True)
         (proj_dir / "stackup.xml").write_text(
             "<stackup name='Megtron7_12L'>\n"
             "  <layer name='TOP' type='signal' thickness_mm='0.035' dk='3.42'/>\n"
@@ -71,8 +86,6 @@ def create_demo_project(solver: str, submit_user: str) -> tuple[Path, str, str, 
         return proj_dir, "pcie_gen5_via_transition.aedt", "Setup1:Sweep", f"HFSS_PCIe5_Via_{ts}"
 
     if solver_l == "sigrity":
-        proj_dir = DEMO_ROOT / user_slug / f"sigrity_vdd_pdn_{ts}"
-        proj_dir.mkdir(parents=True, exist_ok=True)
         (proj_dir / "run_powersi.tcl").write_text(
             "# Cadence Sigrity PowerSI Batch TCL\n"
             "sigrity::set_freq_range -start 1e6 -stop 5e9 -points 201\n"
@@ -90,23 +103,18 @@ def create_demo_project(solver: str, submit_user: str) -> tuple[Path, str, str, 
         )
         return proj_dir, "vdd_core_pdn.spd", "-tcl run_powersi.tcl", f"Sigrity_PDN_Sweep_{ts}"
 
-    if solver_l == "ads":
-        proj_dir = DEMO_ROOT / user_slug / f"ads_lna_28ghz_{ts}"
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        (proj_dir / "substrate.subst").write_text(
-            "<Substrate name='RO4350B'>\n"
-            "  <Dielectric er='3.48' tand='0.0037' h_mil='10'/>\n"
-            "</Substrate>\n",
-            encoding="utf-8",
-        )
-        (proj_dir / "lna_28ghz_sparam.net").write_text(
-            "; Keysight ADS Netlist - 28GHz mmWave LNA\n"
-            "Options ResourceUsage=yes\n"
-            "S_Param:SP1 Start=20 GHz Stop=36 GHz Step=0.25 GHz\n"
-            "Port:P1 n_in 0 Num=1 Z=50 Ohm\n"
-            "Port:P2 n_out 0 Num=2 Z=50 Ohm\n",
-            encoding="utf-8",
-        )
-        return proj_dir, "lna_28ghz_sparam.net", "", f"ADS_28GHz_LNA_{ts}"
-
-    raise ValueError(f"Unsupported demo solver: {solver}")
+    (proj_dir / "substrate.subst").write_text(
+        "<Substrate name='RO4350B'>\n"
+        "  <Dielectric er='3.48' tand='0.0037' h_mil='10'/>\n"
+        "</Substrate>\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "lna_28ghz_sparam.net").write_text(
+        "; Keysight ADS Netlist - 28GHz mmWave LNA\n"
+        "Options ResourceUsage=yes\n"
+        "S_Param:SP1 Start=20 GHz Stop=36 GHz Step=0.25 GHz\n"
+        "Port:P1 n_in 0 Num=1 Z=50 Ohm\n"
+        "Port:P2 n_out 0 Num=2 Z=50 Ohm\n",
+        encoding="utf-8",
+    )
+    return proj_dir, "lna_28ghz_sparam.net", "", f"ADS_28GHz_LNA_{ts}"

@@ -12,14 +12,18 @@ import zipfile
 from fastapi.testclient import TestClient
 import pytest
 
+from cluster_helpers import ADMIN_PASSWORD, configure_master, worker_headers
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from server import config, db, main, scheduler
 
 
 @pytest.fixture
 def api(tmp_path, monkeypatch):
+    configure_master(monkeypatch, ["a", "b", "alias", "old", "current", "node", "lab",
+                                   *(f"s{i}" for i in range(10))], legacy=True, register=True)
     for module, attr, value in (
-        (config, "DATA_DIR", tmp_path), (config, "STAGING_DIR", tmp_path / "staging"),
+        (config, "DATA_DIR", tmp_path / "data"), (config, "STAGING_DIR", tmp_path / "staging"),
         (main, "STAGING_DIR", tmp_path / "staging"), (config, "DEMO_ROOT", tmp_path / "demo"),
         (config, "DB_PATH", tmp_path / "test.db"), (db, "DB_PATH", tmp_path / "test.db"),
     ):
@@ -27,12 +31,12 @@ def api(tmp_path, monkeypatch):
     monkeypatch.delenv("JOBQUEUE_LICENSE_LIMITS", raising=False)
     monkeypatch.delenv("JOBQUEUE_RAM_RESERVE_GB", raising=False)
     with TestClient(main.app) as client:
-        client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).raise_for_status()
+        client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).raise_for_status()
         yield client
 
 
 def machine(api, wid, total=64, free=56, protocol=2, hostname=None):
-    return api.post("/api/workers/register", json={
+    return api.post("/api/workers/register", headers=worker_headers(wid), json={
         "worker_id": wid, "hostname": hostname or wid, "cpu_cores": 32, "physical_cores": 8,
         "total_ram_gb": total, "free_ram_gb": free, "cpu_usage_percent": 10, "protocol": protocol,
         "scratch_free_gb": 60, "solvers": {"ansys": {"installed": True, "version": "2026.1"}},
@@ -41,7 +45,9 @@ def machine(api, wid, total=64, free=56, protocol=2, hostname=None):
 
 def submit(api, tmp_path, **kwargs):
     folder = tmp_path / "project"
-    folder.mkdir(exist_ok=True)
+    if folder.exists():
+        folder = tmp_path / f"project-{len(list(tmp_path.glob('project*')))}"
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / "board.aedt").write_text("test")
     req = dict(operator_dir=str(folder), entry_file="board.aedt", solver="ansys",
                req_cores=8, req_ram_gb=32, solver_version="v261")
@@ -50,7 +56,7 @@ def submit(api, tmp_path, **kwargs):
 
 
 def lease(api, wid, protocol=2):
-    r = api.post(f"/api/workers/{wid}/lease", json={"protocol": protocol})
+    r = api.post(f"/api/workers/{wid}/lease", headers=worker_headers(wid), json={"protocol": protocol})
     assert r.is_success, r.text
     return r.json()["job"]
 
@@ -92,31 +98,31 @@ def test_global_match_preflight_release_and_no_stale_writes(api, tmp_path):
     assert first["worker_core_limit"] == 8
     assert "execution_id" not in api.get(url).json()["job"]
     assert "execution_id" not in api.get("/api/jobs").json()["jobs"][0]
-    old = dict(execution_id=first["execution_id"])
-    assert api.get(url+"/input.zip").status_code == 409
-    assert api.get(url+"/input.zip", params=old).is_success
+    old = worker_headers("a", first["execution_id"])
+    assert api.get(url+"/input.zip", headers=worker_headers("a")).status_code == 409
+    assert api.get(url+"/input.zip", headers=old).is_success
     release = {"worker_id": "a", "free_ram_gb": 3, "scratch_free_gb": 60, "reason": "low memory"}
-    assert api.post(url+"/release", params=old, json=release).json()["job"]["status"] == "QUEUED"
+    assert api.post(url+"/release", headers=old, json=release).json()["job"]["status"] == "QUEUED"
     assert not db.list_workers()[0]["allocated_cores"]
-    new = dict(execution_id=lease(api, "b")["execution_id"])
+    new = worker_headers("b", lease(api, "b")["execution_id"])
     assert new != old
-    assert api.post(url+"/started", params=new, json={"worker_id": "a"}).status_code == 409
-    assert api.post(url+"/started", params=new, json={"worker_id": "b"}).is_success
-    assert api.post(url+"/release", params=new, json={**release, "worker_id":"b"}).status_code == 409
-    assert api.post(url+"/logs", params=old, json={"lines":[{"line":"stale"}]}).status_code == 409
+    assert api.post(url+"/started", headers=new, json={"worker_id": "a"}).status_code == 403
+    assert api.post(url+"/started", headers=new, json={"worker_id": "b"}).is_success
+    assert api.post(url+"/release", headers=new, json={**release, "worker_id":"b"}).status_code == 409
+    assert api.post(url+"/logs", headers=old, json={"lines":[{"line":"stale"}]}).status_code == 409
     assert db.get_job_logs(jid) == []
-    assert api.post(url+"/complete", params=old, json={"worker_id":"a","status":"SUCCEEDED"}).status_code == 409
+    assert api.post(url+"/complete", headers=old, json={"worker_id":"a","status":"SUCCEEDED"}).status_code == 409
     buf = io.BytesIO()
     with zipfile.ZipFile(buf,"w") as z:
         z.writestr("result.txt","content")
     part = {"archive": ("result.zip", buf.getvalue())}
-    assert api.post(url+"/result", params=old, files=part).status_code == 409
+    assert api.post(url+"/result", headers=old, files=part).status_code == 409
     assert not (tmp_path / "project/result.txt").exists()
     assert not list((tmp_path / "staging").rglob("*.part"))
-    assert api.post(url+"/result", params=new, files=part).is_success
+    assert api.post(url+"/result", headers=new, files=part).is_success
     assert (tmp_path / "project/result.txt").read_text() == "content"
     assert lease(api, "b") is None
-    assert api.post(url+"/complete", params=new, json={"worker_id":"b","status":"SUCCEEDED"}).is_success
+    assert api.post(url+"/complete", headers=new, json={"worker_id":"b","status":"SUCCEEDED"}).is_success
     assert all(not w["allocated_cores"] for w in db.list_workers())
 
 
@@ -125,14 +131,14 @@ def test_disconnect_holds_machine_until_original_contact_or_confirmation(api, tm
     machine(api, "b")
     jid = submit(api, tmp_path).json()["job"]["job_id"]
     orig = lease(api, "a")
-    key = {"execution_id": orig["execution_id"]}
+    key = worker_headers("a", orig["execution_id"])
     url = f"/api/jobs/{jid}"
-    api.post(url+"/started", params=key, json={"worker_id":"a"}).raise_for_status()
+    api.post(url+"/started", headers=key, json={"worker_id":"a"}).raise_for_status()
     lost = lose_contact(jid)
     assert lease(api, "b") is None
     assert api.delete("/api/workers/a").status_code == 409
     assert db.list_workers()[0]["allocated_cores"] == 8
-    assert api.post(url+"/logs", json={"lines":[]}, params=key).json()["status"] == "RUNNING"
+    assert api.post(url+"/logs", json={"lines":[]}, headers=key).json()["status"] == "RUNNING"
     lost_again = lose_contact(jid)
     payload = {"action":"requeue","confirmed_stopped":True,"reconcile_at":lost}
     assert api.post(url+"/resolve", json=payload).status_code == 409
@@ -140,7 +146,7 @@ def test_disconnect_holds_machine_until_original_contact_or_confirmation(api, tm
     assert api.post(url+"/resolve", json={**payload,"confirmed_stopped":False}).status_code == 400
     assert api.post(url+"/resolve", json=payload).json()["job"]["status"] == "QUEUED"
     assert lease(api, "b")["job_id"] == jid
-    assert api.post(url+"/complete", params=key, json={"status":"SUCCEEDED","worker_id":"a"}).status_code == 409
+    assert api.post(url+"/complete", headers=key, json={"status":"SUCCEEDED","worker_id":"a"}).status_code == 409
     assert db.get_job(jid)["assigned_worker_id"] == "b"
 
 
@@ -152,12 +158,12 @@ def test_execution_heartbeat_keeps_job_live_without_logs_and_restores_its_phase(
     if phase != "DISPATCHED":
         db.mark_job_started(jid, "a", key)
     if phase == "STAGE_OUT":
-        assert db.begin_result_writeback(jid, key)
-    heartbeat = {"job_id": jid, "execution_id": key, "free_ram_gb": 42}
+        assert db.begin_result_writeback(jid, key, worker_id="a")
+    heartbeat = {"job_id": jid, "free_ram_gb": 42}
     url = "/api/workers/a/heartbeat"
     with db.get_conn() as conn:
         conn.execute("UPDATE jobs SET contact_at=0 WHERE job_id=?", (jid,))
-    reply = api.post(url, json=heartbeat)
+    reply = api.post(url, headers=worker_headers("a", key), json=heartbeat)
     reply.raise_for_status()
     assert key not in reply.text
     scheduler.run_watchdog_sweep()
@@ -165,8 +171,8 @@ def test_execution_heartbeat_keeps_job_live_without_logs_and_restores_its_phase(
     assert not any(e["event"] == "RECONCILING" for e in db.get_job_events(jid))
 
     lost = lose_contact(jid)
-    api.post(url, json=heartbeat).raise_for_status()
-    api.post(url, json=heartbeat).raise_for_status()
+    api.post(url, headers=worker_headers("a", key), json=heartbeat).raise_for_status()
+    api.post(url, headers=worker_headers("a", key), json=heartbeat).raise_for_status()
     job = db.get_job(jid)
     assert job["status"] == phase and job["contact_at"] >= lost
     assert job["reconcile_from"] is None and job["reconcile_at"] is None
@@ -185,11 +191,13 @@ def test_idle_wrong_and_late_heartbeats_cannot_revive_an_execution(api, tmp_path
     before = db.get_job(jid)["contact_at"]
     original = {"job_id": jid, "execution_id": key}
     for worker, payload, expected in [
-        ("a", {}, 200), ("a", {"job_id": jid}, 200), ("a", {"execution_id": key}, 200),
-        ("a", {**original, "execution_id": ""}, 200), ("b", original, 409),
+        ("a", {}, 200), ("a", {"job_id": jid}, 409), ("a", {"execution_id": key}, 409),
+        ("a", {**original, "execution_id": ""}, 409), ("b", original, 409),
         ("a", {**original, "execution_id": "stale"}, 409), ("a", {**original, "job_id": jid + 1}, 409),
     ]:
-        assert api.post(f"/api/workers/{worker}/heartbeat", json=payload).status_code == expected
+        headers = worker_headers(worker, payload.get("execution_id", ""))
+        body = {k: v for k, v in payload.items() if k != "execution_id"}
+        assert api.post(f"/api/workers/{worker}/heartbeat", headers=headers, json=body).status_code == expected
         job = db.get_job(jid)
         assert job["status"] == "RECONCILING" and job["contact_at"] == before
     db.resolve_execution(jid, "requeue", lost, "admin")
@@ -198,14 +206,14 @@ def test_idle_wrong_and_late_heartbeats_cannot_revive_an_execution(api, tmp_path
     new_key = lease(api, "a")["execution_id"]
     assert new_key != key
     lose_contact(jid)
-    assert api.post("/api/workers/a/heartbeat", json=original).status_code == 409
+    assert api.post("/api/workers/a/heartbeat", headers=worker_headers("a", key), json={"job_id": jid}).status_code == 409
     assert db.get_job(jid)["status"] == "RECONCILING"
-    replacement = {**original, "execution_id": new_key}
-    api.post("/api/workers/a/heartbeat", json=replacement).raise_for_status()
+    replacement = {"job_id": jid}
+    api.post("/api/workers/a/heartbeat", headers=worker_headers("a", new_key), json=replacement).raise_for_status()
     assert db.get_job(jid)["status"] == "DISPATCHED"
-    api.post(f"/api/jobs/{jid}/complete", params={"execution_id": new_key},
+    api.post(f"/api/jobs/{jid}/complete", headers=worker_headers("a", new_key),
              json={"worker_id": "a", "status": "FAILED"}).raise_for_status()
-    assert api.post("/api/workers/a/heartbeat", json=replacement).status_code == 409
+    assert api.post("/api/workers/a/heartbeat", headers=worker_headers("a", new_key), json=replacement).status_code == 409
     assert db.get_job(jid)["status"] == "FAILED"
 
 
@@ -224,11 +232,11 @@ def test_jobs_need_complete_inputs_compatible_worker_and_live_samples(api, tmp_p
     machine(api, "current", free=30)
     assert lease(api, "current") is None
     assert "可派" in db.get_job(jid)["queue_reason"]
-    api.post("/api/workers/current/heartbeat", json={"free_ram_gb": 56})
+    api.post("/api/workers/current/heartbeat", headers=worker_headers("current"), json={"free_ram_gb": 56})
     with db.get_conn() as c:
         c.execute("UPDATE workers SET ram_sample_at=0 WHERE worker_id='current'")
     assert lease(api, "current") is None
-    api.post("/api/workers/current/heartbeat", json={"free_ram_gb":56})
+    api.post("/api/workers/current/heartbeat", headers=worker_headers("current"), json={"free_ram_gb":56})
     assert lease(api, "current")["job_id"] == jid
 
 
@@ -258,7 +266,7 @@ def test_packaging_upload_does_not_block_other_job_heartbeats(api, tmp_path, mon
         upload = pool.submit(api.post, "/api/jobs/submit_upload", files=files,
                              data={"entry_file": "test.aedt", "solver": "ansys", "solver_mode": "mock"})
         assert packing.wait(3)
-        api.post(f"/api/jobs/{jid}/logs", params={"execution_id": key}, json={"lines": []}).raise_for_status()
+        api.post(f"/api/jobs/{jid}/logs", headers=worker_headers("node", key), json={"lines": []}).raise_for_status()
         contacted.set()
         result = upload.result()
         assert result.is_success, result.text
@@ -280,13 +288,13 @@ def test_web_folder_preserves_nested_entry_and_returns_download(api, tmp_path):
         assert {path: staged.read(path) for path in staged.namelist()} == project
 
     machine(api, "node").raise_for_status()
-    key = {"execution_id": lease(api, "node")["execution_id"]}
+    key = worker_headers("node", lease(api, "node")["execution_id"])
     url = f"/api/jobs/{job['job_id']}"
-    api.post(url + "/started", params=key, json={"worker_id": "node"}).raise_for_status()
+    api.post(url + "/started", headers=key, json={"worker_id": "node"}).raise_for_status()
     result = io.BytesIO()
     with zipfile.ZipFile(result, "w") as archive:
         archive.writestr("result.txt", "simulated")
-    uploaded = api.post(url + "/result", params=key, files={"archive": ("result.zip", result.getvalue())})
+    uploaded = api.post(url + "/result", headers=key, files={"archive": ("result.zip", result.getvalue())})
     uploaded.raise_for_status()
     assert uploaded.json()["job"]["return_status"] == "READY_FOR_DOWNLOAD"
 
@@ -296,7 +304,7 @@ def test_cancel_during_staging_never_requeues(api, tmp_path):
     jid = submit(api, tmp_path).json()["job"]["job_id"]
     job = lease(api, "a")
     api.post(f"/api/jobs/{jid}/cancel").raise_for_status()
-    api.post(f"/api/jobs/{jid}/release", params={"execution_id":job["execution_id"]},
+    api.post(f"/api/jobs/{jid}/release", headers=worker_headers("a", job["execution_id"]),
              json={"worker_id":"a","reason":"no RAM"}).raise_for_status()
     assert db.get_job(jid)["status"] == "CANCELLED"
     assert not db.list_workers()[0]["allocated_cores"]
@@ -305,6 +313,7 @@ def test_cancel_during_staging_never_requeues(api, tmp_path):
 
 def test_rolling_upgrade_asks_for_registration_and_preserves_old_attempt(api, tmp_path):
     machine(api, "old", protocol=1).raise_for_status()
+    api.headers.update(worker_headers("old"))
     job = submit(api, tmp_path, solver_mode="mock", solver_version="").json()["job"]
     url = f"/api/jobs/{job['job_id']}"
     assert lease(api, "old", 1)["execution_id"] == ""
@@ -327,7 +336,7 @@ def test_ten_nodes_serve_two_users_once_and_preserve_capacity(api, tmp_path):
     for _ in range(11):
         submit(api, tmp_path).raise_for_status()
     api.post("/api/auth/register", json={"username":"second","password":"temporary-test"}).raise_for_status()
-    other = submit(api, tmp_path).json()["job"]
+    other = submit(api, Path(api.get("/api/overview").json()["demo_root"])).json()["job"]
     assert other["submit_user"] == "second"
     with ThreadPoolExecutor(10) as pool:
         batch = list(pool.map(lambda wid: lease(api, wid), nodes[::-1]))
@@ -338,7 +347,7 @@ def test_ten_nodes_serve_two_users_once_and_preserve_capacity(api, tmp_path):
     first = batch[0]
     wid = first["assigned_worker_id"]
     assert lease(api, wid) is None
-    api.post(f"/api/jobs/{first['job_id']}/complete", params={"execution_id":first["execution_id"]},
+    api.post(f"/api/jobs/{first['job_id']}/complete", headers=worker_headers(wid, first["execution_id"]),
              json={"worker_id":wid,"status":"FAILED"}).raise_for_status()
     assert lease(api, wid)
     assert len(db.list_jobs(status="QUEUED")) == 1

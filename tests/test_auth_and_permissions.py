@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import io
 import sys
-import tempfile
 import zipfile
 from pathlib import Path
 
 import pytest
+
+from cluster_helpers import ADMIN_PASSWORD, configure_master, worker_headers
 from fastapi.testclient import TestClient
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -22,9 +23,10 @@ from server import main as srv_main
 
 
 @pytest.fixture()
-def auth_client(monkeypatch):
+def auth_client(monkeypatch, tmp_path):
     """Provide an isolated SQLite DB and TestClient for authentication & RBAC tests."""
-    tmp = Path(tempfile.mkdtemp(prefix="jq_auth_test_"))
+    configure_master(monkeypatch, ["worker1"], register=True, custom=True, legacy=True)
+    tmp = tmp_path
     data_dir = tmp / "data"
     staging_dir = data_dir / "staging"
     demo_dir = tmp / "demo"
@@ -60,18 +62,18 @@ def test_admin_login_me_logout_and_password_change(auth_client):
     bad = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
     assert bad.status_code == 401
 
-    ok = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    ok = client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
     assert ok.status_code == 200
     body = ok.json()
     assert body["user"]["username"] == "admin"
     assert body["user"]["role"] == "admin"
-    assert body["user"]["api_token"].startswith("jq_")
+    assert "api_token" not in body["user"] and "session_token" not in body
 
     me = client.get("/api/auth/me")
     assert me.status_code == 200 and me.json()["user"]["username"] == "admin"
 
     # Change password
-    pw_res = client.post("/api/auth/password", json={"current_password": "admin123", "new_password": "newpass99"})
+    pw_res = client.post("/api/auth/password", json={"current_password": ADMIN_PASSWORD, "new_password": "JqUpdated_21!xyz"})
     assert pw_res.status_code == 200
 
     # Logout clears session
@@ -79,8 +81,8 @@ def test_admin_login_me_logout_and_password_change(auth_client):
     assert client.get("/api/auth/me").status_code == 401
 
     # Old password fails, new password works
-    assert client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 401
-    assert client.post("/api/auth/login", json={"username": "admin", "password": "newpass99"}).status_code == 200
+    assert client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "JqUpdated_21!xyz"}).status_code == 200
 
 
 def test_registration_ownership_and_rbac_isolation(auth_client):
@@ -93,21 +95,21 @@ def test_registration_ownership_and_rbac_isolation(auth_client):
     # Register alice
     r_a = alice_c.post(
         "/api/auth/register",
-        json={"username": "alice", "password": "password123", "display_name": "Alice SI"},
+        json={"username": "alice", "password": "Seed-Account_28!xyz", "display_name": "Alice SI"},
     )
     assert r_a.status_code == 200
     assert r_a.json()["user"]["role"] == "user"
 
     # Duplicate username blocked
-    dup = bob_c.post("/api/auth/register", json={"username": "alice", "password": "password123"})
+    dup = bob_c.post("/api/auth/register", json={"username": "alice", "password": "Seed-Account_28!xyz"})
     assert dup.status_code == 409
 
     # Register bob
-    r_b = bob_c.post("/api/auth/register", json={"username": "bob", "password": "password123"})
+    r_b = bob_c.post("/api/auth/register", json={"username": "bob", "password": "Seed-Account_28!xyz"})
     assert r_b.status_code == 200
 
     # Alice submits a job attempting to spoof submit_user="bob"; server must force "alice"
-    proj_dir = tmp / "alice_sim"
+    proj_dir = Path(alice_c.get("/api/overview").json()["demo_root"]) / "alice_sim"
     proj_dir.mkdir(parents=True, exist_ok=True)
     (proj_dir / "top.sp").write_text("* test\n.end\n", encoding="utf-8")
 
@@ -135,7 +137,7 @@ def test_registration_ownership_and_rbac_isolation(auth_client):
 
     # Admin can view users and also manage any job
     admin_c = TestClient(srv_main.app, base_url=base_url)
-    assert admin_c.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
+    assert admin_c.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).status_code == 200
     users = admin_c.get("/api/users").json()["users"]
     usernames = {u["username"] for u in users}
     assert {"admin", "alice", "bob"}.issubset(usernames)
@@ -144,13 +146,14 @@ def test_registration_ownership_and_rbac_isolation(auth_client):
 @pytest.mark.parametrize("cancel_at", ["before_upload", "before_publish", "after_publish"])
 def test_cancel_and_result_writeback_are_mutually_exclusive(auth_client, monkeypatch, cancel_at):
     client, tmp = auth_client
-    client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).raise_for_status()
+    client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).raise_for_status()
     project = tmp / "project"
     project.mkdir()
     result = project / "solution.dat"
     result.write_bytes(b"original")
     worker = {"worker_id": "worker1", "hostname": "node1", "cpu_usage_percent": 1,
               "free_ram_gb": 12, "scratch_free_gb": 32}
+    client.headers.update(worker_headers("worker1"))
     client.post("/api/workers/register", json=worker).raise_for_status()
     submitted = client.post("/api/jobs/submit_path", json={
         "operator_dir": str(project), "entry_file": "test.cmd", "solver": "custom",
@@ -169,9 +172,9 @@ def test_cancel_and_result_writeback_are_mutually_exclusive(auth_client, monkeyp
     elif cancel_at == "before_publish":
         begin = srv_db.begin_result_writeback
 
-        def cancel_before_publish(job_id, execution_id):
+        def cancel_before_publish(job_id, execution_id, *args, **kwargs):
             srv_db.cancel_job(job_id)
-            return begin(job_id, execution_id)
+            return begin(job_id, execution_id, *args, **kwargs)
 
         monkeypatch.setattr(srv_db, "begin_result_writeback", cancel_before_publish)
 
@@ -199,16 +202,16 @@ def test_api_token_rotation_and_admin_disable_revocation(auth_client):
     client, _ = auth_client
     base_url = str(client.base_url)
 
-    reg = client.post("/api/auth/register", json={"username": "charlie", "password": "password123"})
+    reg = client.post("/api/auth/register", json={"username": "charlie", "password": "Seed-Account_28!xyz"})
     assert reg.status_code == 200
-    tok1 = reg.json()["user"]["api_token"]
+    tok1 = client.post("/api/auth/token/reveal", json={"password": "Seed-Account_28!xyz"}).json()["api_token"]
 
     # Bearer token works without cookies
     anon = TestClient(srv_main.app, base_url=base_url)
     assert anon.get("/api/overview", headers={"Authorization": f"Bearer {tok1}"}).status_code == 200
 
     # Rotate token -> old token stops working, new token works
-    rot = client.post("/api/auth/token/rotate")
+    rot = client.post("/api/auth/token/rotate", json={"password": "Seed-Account_28!xyz"})
     assert rot.status_code == 200
     tok2 = rot.json()["api_token"]
     assert tok2 != tok1
@@ -217,7 +220,7 @@ def test_api_token_rotation_and_admin_disable_revocation(auth_client):
 
     # Admin disables charlie -> both cookie session and API token are revoked immediately
     admin_c = TestClient(srv_main.app, base_url=base_url)
-    assert admin_c.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
+    assert admin_c.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).status_code == 200
     charlie_row = next(u for u in admin_c.get("/api/users").json()["users"] if u["username"] == "charlie")
 
     dis = admin_c.patch(f"/api/users/{charlie_row['user_id']}", json={"is_active": False})
@@ -225,4 +228,4 @@ def test_api_token_rotation_and_admin_disable_revocation(auth_client):
 
     assert client.get("/api/auth/me").status_code == 401
     assert anon.get("/api/overview", headers={"Authorization": f"Bearer {tok2}"}).status_code == 401
-    assert anon.post("/api/auth/login", json={"username": "charlie", "password": "password123"}).status_code == 403
+    assert anon.post("/api/auth/login", json={"username": "charlie", "password": "Seed-Account_28!xyz"}).status_code == 403

@@ -119,7 +119,8 @@ def test_windows_job_commit_includes_short_lived_child_after_exit(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt" and not sys.platform.startswith("linux"), reason="Job counters unavailable")
-def test_worker_reports_allocated_child_memory_before_completion(tmp_path):
+def test_worker_reports_allocated_child_memory_before_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOBQUEUE_ALLOW_CUSTOM", "1")
     # A silent solver waits for the API to observe its memory, with no real
     # Master, commercial executable or production project involved.
     ack = tmp_path / "measurement-received"

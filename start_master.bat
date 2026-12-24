@@ -2,7 +2,9 @@
 setlocal
 cd /d "%~dp0"
 echo ==========================================================
-echo   JobQueue Master Control Plane (0.0.0.0:8000)
+echo   JobQueue Master Control Plane
 echo ==========================================================
-uv run uvicorn server.main:app --host 0.0.0.0 --port 8000
+uv run python -m server.launch
+set "JQ_EXIT_CODE=%ERRORLEVEL%"
 pause
+exit /b %JQ_EXIT_CODE%

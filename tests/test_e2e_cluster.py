@@ -8,7 +8,6 @@ import shlex
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -16,6 +15,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+
+from cluster_helpers import ADMIN_PASSWORD, configure_master, worker_key
 import uvicorn
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -28,18 +29,24 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def cluster_env():
+def cluster_env(tmp_path_factory, request):
     """Spin up an isolated Master server and a real Worker subprocess with a dedicated scratch root."""
-    tmp_root = Path(tempfile.mkdtemp(prefix="jq_e2e_"))
+    tmp_root = tmp_path_factory.mktemp("jq_e2e")
+    patch = pytest.MonkeyPatch()
+    request.addfinalizer(patch.undo)
+    configure_master(patch, ["win-test-node-1"], custom=True)
+    patch.setenv("JOBQUEUE_CLI_CONFIG_DIR", str(tmp_root / "cli-profile"))
+    patch.delenv("JOBQUEUE_TOKEN", raising=False)
+    patch.delenv("JOBQUEUE_SERVER", raising=False)
     data_dir = tmp_root / "master_data"
     demo_dir = tmp_root / "demo_projects"
     worker_scratch = tmp_root / "worker_scratch"
     worker_scratch.mkdir(parents=True, exist_ok=True)
 
-    os.environ["JOBQUEUE_DATA_DIR"] = str(data_dir)
-    os.environ["JOBQUEUE_DB_PATH"] = str(data_dir / "jobqueue.db")
-    os.environ["JOBQUEUE_DEMO_ROOT"] = str(demo_dir)
-    os.environ["JOBQUEUE_HEARTBEAT_TIMEOUT"] = "15"
+    patch.setenv("JOBQUEUE_DATA_DIR", str(data_dir))
+    patch.setenv("JOBQUEUE_DB_PATH", str(data_dir / "jobqueue.db"))
+    patch.setenv("JOBQUEUE_DEMO_ROOT", str(demo_dir))
+    patch.setenv("JOBQUEUE_HEARTBEAT_TIMEOUT", "15")
 
     # Import server modules and bind paths to tmp_root regardless of prior imports
     if str(ROOT_DIR) not in sys.path:
@@ -91,7 +98,7 @@ def cluster_env():
         raise RuntimeError("Master server failed to start in test fixture")
 
     # Authenticate client as default admin
-    login_res = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    login_res = client.post("/api/auth/login", headers={"X-JQ-Client": "cli"}, json={"username": "admin", "password": ADMIN_PASSWORD})
     assert login_res.status_code == 200, login_res.text
     admin_token = login_res.json()["user"]["api_token"]
 
@@ -114,6 +121,7 @@ def cluster_env():
             "0.4",
         ],
         cwd=ROOT_DIR,
+        env={**os.environ, "JOBQUEUE_WORKER_KEY": worker_key("win-test-node-1")},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -252,81 +260,72 @@ def test_bsub_cli_round_trip_and_remote_pull(cluster_env):
     remote_op_dir.mkdir(parents=True, exist_ok=True)
     (remote_op_dir / "channel_top.sp").write_text("* Remote CLI test\n.tran 1p 1n\n.end\n", encoding="utf-8")
 
-    cli_cfg_path = ROOT_DIR / "cli" / "cli_config.json"
-    had_cfg = cli_cfg_path.exists()
-    old_cfg = cli_cfg_path.read_text(encoding="utf-8") if had_cfg else ""
-    try:
-        login_cmd = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT_DIR / "cli" / "bsub.py"),
-                "login",
-                "-u",
-                "admin",
-                "-p",
-                "admin123",
-                "--server",
-                base_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert login_cmd.returncode == 0, login_cmd.stderr + login_cmd.stdout
-        assert "API token saved" in login_cmd.stdout
+    login_cmd = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT_DIR / "cli" / "bsub.py"),
+            "login",
+            "-u",
+            "admin",
+            "-p",
+            ADMIN_PASSWORD,
+            "--server",
+            base_url,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert login_cmd.returncode == 0, login_cmd.stderr + login_cmd.stdout
+    assert "API token saved" in login_cmd.stdout
 
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT_DIR / "cli" / "bsub.py"),
-                "submit",
-                "--server",
-                base_url,
-                "-s",
-                "hspice",
-                "-d",
-                str(remote_op_dir),
-                "-e",
-                "channel_top.sp",
-                "-n",
-                "2",
-                "--mode",
-                "mock",
-                "--wait",
-                "--purge-staging",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=40,
-        )
-        assert res.returncode == 0, res.stderr + res.stdout
-        assert "Returned" in res.stdout
-        assert (remote_op_dir / "channel_top.lis").exists()
-        assert (remote_op_dir / "channel_top_waveform.csv").exists()
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT_DIR / "cli" / "bsub.py"),
+            "submit",
+            "--server",
+            base_url,
+            "-s",
+            "hspice",
+            "-d",
+            str(remote_op_dir),
+            "-e",
+            "channel_top.sp",
+            "-n",
+            "2",
+            "--mode",
+            "mock",
+            "--wait",
+            "--purge-staging",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=40,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "Returned" in res.stdout
+    assert (remote_op_dir / "channel_top.lis").exists()
+    assert (remote_op_dir / "channel_top_waveform.csv").exists()
 
-        # Check bjobs & bhosts CLI commands with explicit --token
-        jobs_cmd = subprocess.run(
-            [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "jobs", "--server", base_url, "--token", admin_token],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert jobs_cmd.returncode == 0 and "CLEAN" in jobs_cmd.stdout
+    # Check bjobs & bhosts CLI commands with explicit --token
+    jobs_cmd = subprocess.run(
+        [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "jobs", "--server", base_url, "--token", admin_token],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert jobs_cmd.returncode == 0 and "CLEAN" in jobs_cmd.stdout
 
-        hosts_cmd = subprocess.run(
-            [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "hosts", "--server", base_url, "--token", admin_token],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert hosts_cmd.returncode == 0 and "ONLINE" in hosts_cmd.stdout
+    hosts_cmd = subprocess.run(
+        [sys.executable, str(ROOT_DIR / "cli" / "bsub.py"), "hosts", "--server", base_url, "--token", admin_token],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert hosts_cmd.returncode == 0 and "ONLINE" in hosts_cmd.stdout
 
-        assert list(worker_scratch.iterdir()) == []
-    finally:
-        if had_cfg:
-            cli_cfg_path.write_text(old_cfg, encoding="utf-8")
-        else:
-            cli_cfg_path.unlink(missing_ok=True)
+    assert list(worker_scratch.iterdir()) == []
 
 
 def test_bkill_cancellation_releases_resources_and_zero_residue(cluster_env):

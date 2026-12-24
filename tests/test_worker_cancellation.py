@@ -22,7 +22,7 @@ def test_cancel_on_dispatch_skips_download_and_solver(tmp_path):
     client.json_request.side_effect = lambda method, url, payload: (
         {"job": {"cancel_requested": True}} if url.endswith("/started") else {}
     )
-    worker.execute_job(client, "node", tmp_path, {}, {"job_id": 1})
+    worker.execute_job(client, "node", tmp_path, {}, {"job_id": 1, "solver": "ansys", "solver_mode": "mock"})
     client.download_file.assert_not_called()
     client.upload_file.assert_not_called()
     method, url, payload = client.json_request.call_args.args

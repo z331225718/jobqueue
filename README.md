@@ -7,12 +7,12 @@
 ## 核心特性
 
 - **多用户认证与 RBAC 权限隔离**：
-  - 支持多工程师注册/登录（PBKDF2-HMAC-SHA256 密码哈希 + `HttpOnly` 会话 Cookie + 个人 `jq_...` CLI Bearer Token）。
+  - 默认由管理员开设工程师账号。支持多账号同时登录、同一账号多端在线和单端退出。浏览器使用 `HttpOnly` 会话 Cookie，CLI 使用个人 `jq_...` 令牌。
   - 区分管理员（`admin`，可管理用户账号、暂停/移除算力节点、管理全局任务）与普通工程师（`user`，任务归属严格隔离，仅可操作本人任务）。
 - **Architectural Studio Web 工作台**：
   - 默认极简浅色工程工作台 + 一键切换深色模式，提供「调度总览」「计算节点集群」「命令行与令牌」「用户与权限」四大视图与滑出式 `bpeek` 实时终端/结果预览抽屉。
 - **操作机集中提交 & 结果自动写回**：
-  - **操作机目录直连 (`server_path`)**：多用户只需登录操作机或 Web，仿真结束后结果文件（如 `.aedtresults`、`.s4p`、`.lis` 等）自动写回操作机原目录（`WRITTEN_BACK`）。
+  - **主控目录直连 (`server_path`)**　普通用户仅能浏览和提交本人主控工程目录，管理员可管理其他授权工程。写回前重新校验账号和目录。任务结束前，其他任务不能再直连同一目录或其父子目录。
   - **本机上传**　新建任务默认使用此模式。点击「浏览目录」打开系统文件夹选择框，选中整个工程后核对入口主文件。多个同名工程按相对路径区分。点击提交才上传，完成后在任务详情下载结果 ZIP。文件超过 1000 个时请先压缩，再点「选择 ZIP」。需要自动写回时可切到「主控目录直连」。
   - **远程 CLI**　使用 `bsub --wait` 或 `pull` 在操作机拉回结果。
 - **局域网零依赖算力节点 & 严格零残留**：
@@ -24,38 +24,35 @@
 
 ## 快速启动
 
-### 1. 启动主控机（Master + 操作机）
-双击 [start_master.bat](start_master.bat)，或运行：
-```powershell
-uv sync --all-extras
-uv run uvicorn server.main:app --host 0.0.0.0 --port 8000
-```
-打开浏览器访问 `http://127.0.0.1:8000`（或局域网 IP `http://<Master-IP>:8000`）：
-- **初始管理员账号**：`admin` / **密码**：`admin123`（可在页面内直接修改密码或创建工程师账号）。
+### 1. 启动主控机
 
-### 2. 局域网第二台 Windows 接入算力集群（零依赖）
-1. 在计算节点打开浏览器登录主控台，进入左侧 **「计算节点集群」**，下载 **`worker_kit.zip`** 并双击 `start_worker.bat`，或直接在计算节点 PowerShell 执行页面提示的一键命令：
-   ```powershell
-   powershell -ExecutionPolicy Bypass -Command "irm http://<Master-IP>:8000/api/bootstrap/install_worker.ps1 | iex"
-   ```
-2. 若局域网连接超时，在主控机管理员 PowerShell 放行 TCP 8000 端口：
-   ```powershell
-   New-NetFirewallRule -DisplayName "JobQueue Master 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow
-   ```
+首次安装先运行 `uv sync --all-extras`，再双击 [start_master.bat](start_master.bat)，或在仓库根目录运行以下命令。
+
+```powershell
+uv run python -m server.launch
+```
+
+默认仅监听 `http://127.0.0.1:8000`。首次启动在终端为 `admin` 设置至少 12 位的密码，随后登录「用户与权限」创建工程师账号。无人值守部署要通过受保护的服务环境提供 `JOBQUEUE_ADMIN_PASS`。注册默认关闭。
+
+**多人生产使用**　先按[生产部署与升级指南](docs/multiuser-production.md)配置 HTTPS、主控工程根目录、节点密钥及服务账号权限。旧库若仍使用内置管理员密码，必须显式配置新密码后才能启动。局域网直连需要配置 TLS 证书和私钥，也可在回环地址前配置可信 HTTPS 反向代理。
+
+### 2. 接入计算节点
+
+在主控的 `JOBQUEUE_WORKER_KEYS` 中为每台 Windows 机器登记独立的节点 ID 和密钥。通过可信渠道将对应密钥单独交给该节点。节点设置 `JOBQUEUE_WORKER_ID` 和 `JOBQUEUE_WORKER_KEY` 后，从主控的「计算节点集群」下载 `worker_kit.zip`，解压并在同一环境运行 `start_worker.bat`。本机 Worker 也需要密钥。分发包里没有密钥。
 
 ### 3. 查看实时负载与升级节点
 
-主控启动时自动补齐旧数据库字段。已有集群请先等所有作业结束，备份数据库，再重启主控并刷新浏览器。逐台暂停分发，待节点空闲后停止旧 Worker，从「计算节点集群」下载 `worker_kit.zip` 并启动 v2.6，确认注册后恢复分发。若已自定义求解器路径，可仅替换 `worker.py`，保留 `worker_config.json`。将其中的 `heartbeat_interval_sec` 调整为 `2.0` 可启用 2 秒上报。旧 Worker 仍可在线，真实 Ansys 作业仅派给支持执行编号的新版节点。
+先停止新提交，等待作业结束，停止旧服务并备份数据库和暂存区。启动新版主控会自动迁移数据库。更新 Worker 脚本、CLI 和浏览器页面，确认节点认证、心跳及模拟任务成功后恢复派发。旧版未携带节点凭据的 Worker 不能接入。保留自定义求解器配置时，检查 `worker_config.json` 里的主控地址和 `heartbeat_interval_sec`，新版默认每 2 秒上报。
 
-**HFSS 进度**　在任务详情查看网格、自适应迭代和扫频的最近记录。Worker v2.4 每隔约 1.5 秒检查当前工程的 `.aedtresults` 目录，读取变化的 `profile.txt` 和 `convergence.txt`。浏览器约每 2 秒刷新一次。进度取决于 AEDT 写出记录的时机，空白表示还没有相应数据。查看多设计作业时可按设计与求解目录切换。
+**HFSS 进度**　在任务详情查看网格、自适应迭代和扫频的最近记录。Worker v2.7 每隔约 1.5 秒检查当前工程的 `.aedtresults` 目录，支持 HFSS 3D 的 `.profile`、`.EMConvData` 以及原有的 `profile.txt` 和 `convergence.txt`。完整报告写出前，还会读取本次求解成功写出的逐轮 `.su` 和逐频点 `*_SU.txt` 文件。浏览器约每 2 秒刷新一次。进度更新取决于 AEDT 写文件的时机。等待求解记录时，页面显示运行时长和可用的 CPU、内存采样曲线。查看多设计作业时可按设计与求解目录切换。
 
 - **收敛**　显示最近的 Pass、四面体数量、最大 ΔS 与目标值。收敛状态以求解器的明确记录为准。当前轮还没有 ΔS 时会标明上一条误差所属的轮次。
-- **扫频**　插值扫频显示基点编号、频率和 S 矩阵误差，单独列出输出点数。离散扫频只显示日志明确给出的当前点或完成点数。曲线中断表示对应基点未记录误差。
-- **历史作业**　有结果权限的用户打开旧任务时，浏览器可从结果包读取小于等于 256 KiB 的上述文本记录，最多读取 16 个文件。已清理的结果包或超出大小限制的记录无法完整回放。文件预览位于日志下方，默认折叠。
+- **扫频**　插值扫频显示基点编号、频率和 S 矩阵误差，单独列出输出点数。曲线中断表示对应基点未记录误差。仅有逐频点文件时，按求解编号分别统计已记录的频率。只有日志明确给出当前点或完成点数时才显示分数进度。
+- **历史作业**　旧 Worker 没有上报详细记录时，有结果权限的用户可以在任务详情查看回传的求解报告。原始报告过大时，浏览器优先读取同一工程和设计变体的 `.aedtexport` 目录中的 `.prof` 和 `.conv` 文件。每个文本文件最多 256 KiB，每单最多读取 16 个文件。已清理的结果包或超出大小限制的记录无法完整回放。文件预览位于日志下方，默认折叠。
 
 **终止作业**　在任务列表或详情点击 `bkill`。排队任务立即取消，已分发的任务显示「等待 Worker 停止」。v2.3 即使没有控制台输出也会约每 0.75 秒查询一次取消请求，停止本次任务的进程树并清理临时目录。主控收到完成报告后显示 `CANCELLED` 并释放资源。主控先接受取消时会拒绝该任务的结果写回，已进入 `STAGE_OUT` 的任务则完成写回。只刷新网页无法更新已经运行的旧 Worker。
 
-- **刷新频率**　新版 Worker 默认每 2 秒上报一次，页面每 2 秒刷新。CPU 使用率需要两次采样，首次注册后需等待一次心跳。旧版 Worker 仍能上报内存。
+- **刷新频率**　新版 Worker 默认每 2 秒上报一次，页面每 2 秒刷新。CPU 使用率需要两次采样，首次注册后需等待一次心跳。
 - **CPU**　总览按在线节点的物理核数加权计算整机使用率。默认按物理核数注册调度容量，探测失败时回退到逻辑处理器数。预估空闲核数按每台机器的空闲比例向下取整，再与未预留的核数取较小值，最后求和。`--cores` 可指定调度额度。整机独占期间，剩余空闲核也不能接新作业。
 - **内存池**　总容量为在线节点物理内存之和。已用量先对每台计算「物理内存总量 − 系统可用内存」，再求和。使用率等于已用量除以总容量。节点详情单独列出作业预留的核数和内存。
 - **统计范围**　仅汇总 `ONLINE` 节点。暂停分发的节点可继续查看整机负载，离线节点隐藏实时读数。任一在线节点缺测或采样超时（默认 18 秒）时，相应集群指标显示「—」，其他节点的读数照常更新。
@@ -95,11 +92,11 @@ uv run uvicorn server.main:app --host 0.0.0.0 --port 8000
 
 ## LSF 兼容命令行 (`cli/bsub.py`)
 
-可直接在页面 **「命令行与令牌」** 下载已预配置好个人 API Token 的 `cli_kit.zip`，或先登录一次：
+「命令行与令牌」页面提供 `cli_kit.zip`，套件不含账号凭据。解压时请保留与 `bsub.py` 同级的 `server` 子目录，其中包含 ZIP 安全处理模块。在独立的 Windows 用户配置中登录一次，CLI 按主控地址保存令牌。输入密码时使用交互提示，不要把密码写在命令行或批处理文件里。以下示例在仓库根目录运行，使用下载套件时省去 `cli\` 前缀。
 
 ```bat
-:: 1. 登录并保存个人 API Token 至 cli_config.json
-python cli\bsub.py login -u admin -p admin123 --server http://127.0.0.1:8000
+:: 1. 登录并记住本人的主控地址
+python cli\bsub.py login -u engineer01 --server https://queue.example.com:8000
 
 :: 2. 自动选择合格节点并等待结果写回原目录
 cli\bsub.bat -s ansys -q high -n 8 -M 32 --solver-version 2026.1 -d F:\ansys_test -e top.aedt --wait
@@ -118,6 +115,7 @@ cli\bkill.bat 1005
 
 ```powershell
 uv run pytest -v
-node --test tests/hfss-progress.test.js tests/job-resources.test.js tests/project-upload.test.js
+uv run python -X utf8 tests/check_multiuser_readiness.py
+node --test "tests/*.test.js"
 ```
 测试覆盖：未登录拦截、注册/登录/密码修改、跨用户越权隔离、API Token 轮换与停用吊销、Ansys/Sigrity/ADS/HSPICE 四求解器调度回写、`bsub` CLI 闭环、`bkill` 取消、算力机零残留验证，以及工作台成功回执核验与 `job_name` 精确查单（`tests/test_completion_receipts.py`）。

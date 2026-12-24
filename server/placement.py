@@ -47,7 +47,9 @@ def scratch_required_gb(job: Row) -> float:
     compressed = path.stat().st_size
     if compressed <= 0:
         raise ValueError("空输入包")
-    expanded = sum(int(item["size"]) for item in job["input_manifest"].values())
+    expanded = job.get("input_total_bytes")
+    if expanded is None:
+        expanded = sum(int(item["size"]) for item in job["input_manifest"].values())
     return 1.0 + (expanded + compressed) / (1024 ** 3)
 
 
@@ -75,6 +77,33 @@ def _version(value: str, solver: str) -> str:
     return value
 
 
+def _exe_version(solver: str, exe: Any) -> str:
+    """Best-effort release version from an installation path (older Workers omit `version`)."""
+    if not isinstance(exe, str) or not exe:
+        return ""
+    if solver == "ansys":
+        # ...\v261\...\ansysedt.exe -> 2026.1, ...\v232\... -> 2023.2
+        match = re.search(r"[/\\]v(\d{2})(\d)[/\\]", exe, re.I)
+        if match:
+            return f"20{match.group(1)}.{match.group(2)}"
+    elif solver == "ads":
+        # ...\ADS2027\... -> 2027
+        match = re.search(r"[/\\]ADS[-_ ]?(\d{4})(?=[/\\]|$)", exe, re.I)
+        if match:
+            return match.group(1)
+    elif solver == "sigrity":
+        # ...\Sigrity2024.0\... -> 2024.0
+        match = re.search(r"[/\\]Sigrity[-_ ]?(\d{4}(?:\.\d+)?)(?=[/\\]|$)", exe, re.I)
+        if match:
+            return match.group(1)
+    elif solver == "hspice":
+        # ...\Hspice2019.03\... -> 2019.03
+        match = re.search(r"[/\\]Hspice[-_ ]?(\d{4}(?:\.\d+)?)(?=[/\\]|$)", exe, re.I)
+        if match:
+            return match.group(1)
+    return ""
+
+
 def _solver_issue(job: Row, worker: Row) -> str:
     solver = job["solver"]
     if solver == "custom":
@@ -85,15 +114,19 @@ def _solver_issue(job: Row, worker: Row) -> str:
     real = mode == "real" or (mode != "mock" and (solver == "ansys" or bool(required)))
     if not isinstance(info, dict) or not info:
         return f"不支持 {solver.upper()}"
-    if real and not info.get("installed"):
+    exe = info.get("exe") or ""
+    installed = info.get("installed")
+    if installed is None:
+        # Older Workers may report only the discovered executable path.
+        installed = bool(exe)
+    if real and not installed:
         return f"缺少 {solver.upper()} 真实求解器"
-    if mode == "mock" or not info.get("installed"):
+    if mode == "mock" or not installed:
         return "" if info.get("mock_supported", True) else "未启用模拟求解器"
     if required:
-        found = info.get("version")
-        if not found and solver == "ansys":
-            match = re.search(r"[/\\](v\d{3})[/\\]", info.get("exe") or "", re.I)
-            found = match.group(1) if match else ""
+        found = info.get("version") or ""
+        if not found:
+            found = _exe_version(solver, exe)
         if _version(str(found or ""), solver) != _version(required, solver):
             return f"需要 {solver.upper()} {required}，当前版本 {found or '未知'}"
     if solver == "ansys" and worker.get("protocol", 0) < 2:

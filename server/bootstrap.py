@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from pathlib import Path
+
+from worker.worker import worker_master_url
 
 from .config import CLI_SCRIPT_PATH, WORKER_SCRIPT_PATH
 
@@ -75,6 +78,10 @@ def build_worker_kit_zip(master_url: str) -> bytes:
         "@echo off\r\n"
         "setlocal\r\n"
         "cd /d \"%~dp0\"\r\n"
+        "if not defined JOBQUEUE_WORKER_KEY (\r\n"
+        "    echo [ERROR] Set JOBQUEUE_WORKER_KEY to the key assigned to this worker before starting.\r\n"
+        "    exit /b 1\r\n"
+        ")\r\n"
         "echo ======================================================\r\n"
         f"echo   JobQueue LAN Compute Worker - Master: {master_url}\r\n"
         "echo   Zero-Residue Mode: ON (scratch wiped after every job)\r\n"
@@ -98,10 +105,12 @@ def build_worker_kit_zip(master_url: str) -> bytes:
         "JobQueue Windows LAN Compute Worker Kit\r\n"
         "========================================\r\n"
         f"Master Server: {master_url}\r\n\r\n"
-        "1. Unzip this folder on any Windows machine in the LAN.\r\n"
-        "2. (Optional) Edit worker_config.json to fill real executable paths for Ansys/Sigrity/ADS/HSPICE.\r\n"
+        "1. Download this kit over HTTPS when the Master is on a different machine, then unzip it on the worker.\r\n"
+        "2. Get this machine's Worker ID and key from the Master administrator. The default ID is win-<lowercase hostname>.\r\n"
+        "3. Set JOBQUEUE_WORKER_KEY in the environment that starts the worker. Set JOBQUEUE_WORKER_ID for a different ID.\r\n"
+        "4. (Optional) Edit worker_config.json to fill real executable paths for Ansys/Sigrity/ADS/HSPICE.\r\n"
         "   If left empty, built-in prototype simulation engines run automatically for end-to-end testing.\r\n"
-        "3. Double-click start_worker.bat to join the cluster!\r\n"
+        "5. Run start_worker.bat to join the cluster.\r\n"
         "   All simulation files run in an isolated temp folder and are completely erased after results return.\r\n"
     )
 
@@ -114,27 +123,20 @@ def build_worker_kit_zip(master_url: str) -> bytes:
     return buf.getvalue()
 
 
-def build_cli_kit_zip(master_url: str, api_token: str = "", username: str = "") -> bytes:
+def build_cli_kit_zip(master_url: str) -> bytes:
     """Build a zero-dependency LSF bsub/bjobs/bhosts/bkill/bpeek CLI kit for Windows Server operator PCs."""
     buf = io.BytesIO()
     cli_code = CLI_SCRIPT_PATH.read_text(encoding="utf-8")
-
-    cfg: dict[str, str] = {"server_url": master_url}
-    if api_token:
-        cfg["api_token"] = api_token
-    if username:
-        cfg["username"] = username
 
     def _bat(subcmd: str) -> str:
         return (
             "@echo off\r\n"
             "setlocal\r\n"
-            f"set \"JOBQUEUE_SERVER={master_url}\"\r\n"
             "where python >nul 2>&1\r\n"
-            "if %ERRORLEVEL%==0 (\r\n"
-            f"    python \"%~dp0bsub.py\" {subcmd} %*\r\n"
-            "    exit /b %ERRORLEVEL%\r\n"
-            ")\r\n"
+            "if errorlevel 1 goto use_py\r\n"
+            f"python \"%~dp0bsub.py\" {subcmd} %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n"
+            ":use_py\r\n"
             f"py -3 \"%~dp0bsub.py\" {subcmd} %*\r\n"
         )
 
@@ -142,6 +144,9 @@ def build_cli_kit_zip(master_url: str, api_token: str = "", username: str = "") 
         "JobQueue Operator Server CLI Kit (LSF bsub compatible)\r\n"
         "======================================================\r\n"
         f"Master Server: {master_url}\r\n\r\n"
+        "Sign in once per Windows user. No account credentials are included.\r\n"
+        "Keep the server subfolder with bsub.py. It contains the shared safe ZIP reader.\r\n"
+        f"  python bsub.py login -u YOUR_NAME --server {master_url}\r\n\r\n"
         "Examples:\r\n"
         "  bsub -s hspice -d D:\\sims\\ddr5 -e top.sp -n 4 --wait\r\n"
         "  bjobs\r\n"
@@ -152,7 +157,8 @@ def build_cli_kit_zip(master_url: str, api_token: str = "", username: str = "") 
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("jobqueue_cli/bsub.py", cli_code)
-        zf.writestr("jobqueue_cli/cli_config.json", json.dumps(cfg, indent=2))
+        zf.writestr("jobqueue_cli/server/__init__.py", "")
+        zf.write(Path(__file__).with_name("storage.py"), "jobqueue_cli/server/storage.py")
         zf.writestr("jobqueue_cli/bsub.bat", _bat("submit"))
         zf.writestr("jobqueue_cli/bjobs.bat", _bat("jobs"))
         zf.writestr("jobqueue_cli/bhosts.bat", _bat("hosts"))
@@ -165,14 +171,17 @@ def build_cli_kit_zip(master_url: str, api_token: str = "", username: str = "") 
 
 def build_install_worker_ps1(master_url: str) -> str:
     """Return a PowerShell one-liner bootstrap script that downloads worker_kit.zip and starts the worker."""
+    master_url = worker_master_url(master_url)
     return (
         "$ErrorActionPreference = 'Stop'\r\n"
+        "if ([string]::IsNullOrWhiteSpace($env:JOBQUEUE_WORKER_KEY) -or $env:JOBQUEUE_WORKER_KEY.Length -lt 32) {\r\n"
+        "    throw 'Set JOBQUEUE_WORKER_KEY to your assigned key of at least 32 characters before starting.'\r\n"
+        "}\r\n"
         f"$MasterUrl = '{master_url}'\r\n"
         "$Dest = Join-Path $env:LOCALAPPDATA 'JobQueueWorker'\r\n"
         "$ZipPath = Join-Path $env:TEMP 'jobqueue_worker_kit.zip'\r\n"
         "Write-Host \"[JobQueue] Downloading LAN worker kit from $MasterUrl ...\" -ForegroundColor Cyan\r\n"
-        "Invoke-WebRequest -Uri \"$MasterUrl/api/bootstrap/worker_kit.zip\" -OutFile $ZipPath -UseBasicParsing\r\n"
-        "if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest }\r\n"
+        "Invoke-WebRequest -Uri \"$MasterUrl/api/bootstrap/worker_kit.zip\" -OutFile $ZipPath -MaximumRedirection 0 -UseBasicParsing\r\n"
         "Expand-Archive -Path $ZipPath -DestinationPath $Dest -Force\r\n"
         "Remove-Item $ZipPath -Force\r\n"
         "$WorkerDir = Join-Path $Dest 'jobqueue_worker'\r\n"

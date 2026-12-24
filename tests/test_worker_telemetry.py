@@ -73,13 +73,14 @@ def test_linux_telemetry_and_unavailable_memory(monkeypatch):
 
 @pytest.mark.parametrize("physical,override,expected", [(8, 0, 8), (8, 4, 4), (None, 0, 16)])
 def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physical, override, expected):
+    monkeypatch.setenv("JOBQUEUE_WORKER_KEY", "test" * 10)
     monkeypatch.setattr(worker, "_INSTANCE_NAME", "JobQueue.test." + tmp_path.name)
     registration = {}
     heartbeats = []
     idle = []
     running, updated = threading.Event(), threading.Event()
 
-    def request(method, path, payload):
+    def request(method, path, payload, *, execution_id=""):
         if path.endswith("/register"):
             registration.update(payload)
         if path.endswith("/lease"):
@@ -87,7 +88,8 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
         if path.endswith("/heartbeat") and not running.is_set():
             idle.append(payload)
         elif path.endswith("/heartbeat"):
-            heartbeats.append(payload)
+            assert "execution_id" not in payload
+            heartbeats.append((payload, execution_id))
             if len(heartbeats) >= 2:
                 updated.set()
         return {}
@@ -98,7 +100,7 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
 
     ticks = itertools.count()
     monkeypatch.setattr(worker, "load_config", lambda _: {"heartbeat_interval_sec": 0.01})
-    monkeypatch.setattr(worker, "MasterClient", lambda _: SimpleNamespace(json_request=request))
+    monkeypatch.setattr(worker, "MasterClient", lambda _, **kw: SimpleNamespace(json_request=request))
     monkeypatch.setattr(worker, "execute_job", execute)
     monkeypatch.setattr(worker, "get_cpu_counts", lambda: (physical, 16))
     monkeypatch.setattr(worker, "_cpu_times", lambda: ((n := next(ticks)) * 25, n * 100))
@@ -113,8 +115,8 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
     assert registration["cpu_usage_percent"] is None
     assert registration["free_ram_gb"] == 10 and f"v{worker.WORKER_VERSION}" in registration["tags"]
     assert idle and all("job_id" not in sample and "execution_id" not in sample for sample in [registration, *idle])
-    for sample in heartbeats:
-        assert sample["job_id"] == 1 and sample["execution_id"] == "current"
+    for sample, execution_id in heartbeats:
+        assert sample["job_id"] == 1 and execution_id == "current"
         assert sample["cpu_usage_percent"] == 75.0
         assert sample["total_ram_gb"] == 32 and sample["free_ram_gb"] == 6
 

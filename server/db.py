@@ -8,10 +8,11 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from math import ceil
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import placement, via_receipt
+from . import auth, placement, via_receipt
 from .config import DB_PATH, HEARTBEAT_TIMEOUT_SEC, QUEUE_PRIORITY, ensure_directories
 
 ACTIVE_ALLOC_STATUSES = ("DISPATCHED", "RUNNING", "STAGE_OUT", "RECONCILING")
@@ -24,6 +25,26 @@ class DispatchConflict(ValueError):
 
 class RegistrationRequired(LookupError):
     """Ask a polling Worker for a fresh capability report."""
+
+
+class AuthenticationChanged(Exception):
+    """The credential expired or was revoked before the account operation committed."""
+
+
+class AdministratorRequired(Exception):
+    """The actor no longer has administrative authority."""
+
+
+class AdministratorConflict(ValueError):
+    """The proposed change would remove a required active administrator."""
+
+
+class UsernameTaken(ValueError):
+    """Another account has the requested username."""
+
+
+class CustomCommandsDisabled(PermissionError):
+    """The queued command is no longer permitted to start."""
 
 
 def _connect() -> sqlite3.Connection:
@@ -141,7 +162,8 @@ def init_db() -> None:
                 default_operator_host TEXT NOT NULL DEFAULT '',
                 is_active INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
-                last_login_at REAL
+                last_login_at REAL,
+                credentials_version INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -149,15 +171,36 @@ def init_db() -> None:
                 user_id INTEGER NOT NULL,
                 created_at REAL NOT NULL,
                 expires_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                credentials_version INTEGER NOT NULL DEFAULT 0,
                 user_agent TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS password_attempt_limits (
+                scope TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                attempts INTEGER NOT NULL,
+                PRIMARY KEY (scope, subject)
+            );
+
+            CREATE TABLE IF NOT EXISTS account_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                action TEXT NOT NULL,
+                actor_user_id INTEGER,
+                target_user_id INTEGER
+            );
+
             CREATE INDEX IF NOT EXISTS idx_jobs_status_prio ON jobs(status, priority DESC, created_at ASC);
             CREATE INDEX IF NOT EXISTS idx_jobs_name_id ON jobs(job_name, job_id);
+            CREATE INDEX IF NOT EXISTS idx_jobs_submit_user_id ON jobs(submit_user, job_id);
             CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs(job_id, id);
             CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, id);
             CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_password_attempt_limits_expiry ON password_attempt_limits(expires_at);
             """
         )
         # Existing installations have a NOT NULL free_ram_gb but no sample times.
@@ -186,6 +229,9 @@ def init_db() -> None:
             ("contact_at", "REAL"),
             ("reconcile_from", "TEXT"),
             ("reconcile_at", "REAL"),
+            ("writeback_user_id", "INTEGER"),
+            ("input_total_bytes", "INTEGER"),
+            ("result_count", "INTEGER"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {sql_type}")
@@ -201,22 +247,7 @@ def init_db() -> None:
         elif row["seq"] < 1000:
             conn.execute("UPDATE sqlite_sequence SET seq = 1000 WHERE name='jobs'")
 
-        # Seed default admin account if users table is empty
-        user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
-        if user_cnt == 0:
-            from .auth import generate_api_token, hash_password
-
-            admin_user = os.environ.get("JOBQUEUE_ADMIN_USER", "admin").strip() or "admin"
-            admin_pass = os.environ.get("JOBQUEUE_ADMIN_PASS", "admin123")
-            conn.execute(
-                """
-                INSERT INTO users (
-                    username, display_name, password_hash, role, api_token,
-                    default_operator_host, is_active, created_at
-                ) VALUES (?, ?, ?, 'admin', ?, '', 1, ?)
-                """,
-                (admin_user, "系统管理员", hash_password(admin_pass), generate_api_token(), time.time()),
-            )
+        _initialize_accounts(conn)
 
 
 def _machine_cores(worker: dict[str, Any]) -> int:
@@ -401,19 +432,20 @@ def upsert_worker_register(payload: dict[str, Any]) -> dict[str, Any]:
             raise
 
 
-def update_worker_heartbeat(worker_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
+def update_worker_heartbeat(worker_id: str, payload: dict[str, Any], *,
+                            minimum_protocol: int = 1) -> tuple[dict[str, Any], bool] | None:
     """Update machine metrics and acknowledge only the execution explicitly reported."""
     now = time.time()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
-            if existing is None:
+            if existing is None or existing["protocol"] < minimum_protocol:
                 conn.execute("ROLLBACK")
                 return None
             cancel_requested = False
-            if payload.get("job_id") and payload.get("execution_id"):
-                contact = _record_job_contact(conn, payload["job_id"], payload["execution_id"], worker_id)
+            if payload.get("job_id"):
+                contact = _record_job_contact(conn, payload["job_id"], payload.get("execution_id", ""), worker_id)
                 if contact is None:
                     raise DispatchConflict("作业已不存在")
                 cancel_requested = bool(contact[0]["cancel_requested"])
@@ -539,20 +571,34 @@ def create_job(
     timeout_sec: int,
     preferred_host: str = "",
     solver_version: str = "",
+    writeback_user_id: int | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     prio = QUEUE_PRIORITY.get(queue, 50)
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if submit_mode == "server_path":
+                # The directory reservation and insertion must use the same writer
+                # transaction. Different job IDs do not isolate shared output files.
+                project = Path(operator_dir)
+                if not writeback_user_id or not project.is_absolute():
+                    raise DispatchConflict("工程目录未授权")
+                for active in conn.execute(
+                    """SELECT operator_dir FROM jobs WHERE submit_mode='server_path'
+                       AND status IN ('QUEUED','DISPATCHED','RUNNING','RECONCILING','STAGE_OUT')"""
+                ):
+                    other = Path(active["operator_dir"])
+                    if project.is_relative_to(other) or other.is_relative_to(project):
+                        raise DispatchConflict("工程目录或其父子目录有未结束任务，请选择独立目录或等待完成")
             cur = conn.execute(
                 """
                 INSERT INTO jobs (
                     job_name, submit_user, operator_host, operator_dir, submit_mode,
                     queue, priority, solver, solver_mode, entry_file, extra_args,
                     req_cores, req_ram_gb, target_host, return_mode, timeout_sec,
-                    status, return_status, created_at, preferred_host, solver_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?, ?, ?)
+                    status, return_status, created_at, preferred_host, solver_version, writeback_user_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'PENDING', ?, ?, ?, ?)
                 """,
                 (
                     job_name,
@@ -574,6 +620,7 @@ def create_job(
                     now,
                     preferred_host.strip(),
                     solver_version.strip(),
+                    writeback_user_id,
                 ),
             )
             job_id = int(cur.lastrowid)
@@ -605,7 +652,9 @@ def fail_input_package(job_id: int, detail: str) -> None:
                 log_job_event(conn, job_id, "FAILED", f"输入准备失败 · {detail}")
 
 
-def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict[str, Any]) -> None:
+def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict[str, Any]) -> bool:
+    total_bytes = sum(int(item["size"]) for item in input_manifest.values())
+    manifest_json = json.dumps(input_manifest, ensure_ascii=False)
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -618,11 +667,13 @@ def set_job_input_package(job_id: int, input_zip_path: str, input_manifest: dict
                 if len(candidates) != 1:
                     raise ValueError("输入包中缺少唯一入口文件")
                 conn.execute("UPDATE jobs SET entry_file=? WHERE job_id=? AND input_zip_path=''", (candidates[0], job_id))
-            conn.execute(
-                "UPDATE jobs SET input_zip_path = ?, input_manifest_json = ? WHERE job_id = ? AND status='QUEUED' AND input_zip_path=''",
-                (input_zip_path, json.dumps(input_manifest, ensure_ascii=False), job_id),
+            changed = conn.execute(
+                """UPDATE jobs SET input_zip_path=?, input_manifest_json=?, input_total_bytes=?
+                   WHERE job_id=? AND status='QUEUED' AND input_zip_path=''""",
+                (input_zip_path, manifest_json, total_bytes, job_id),
             )
             conn.execute("COMMIT")
+            return changed.rowcount == 1
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -635,7 +686,8 @@ def _active_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     )]
 
 
-def _workers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def _workers(conn: sqlite3.Connection, *, allowed_ids: frozenset[str] | None = None,
+             minimum_protocol: int = 1) -> list[dict[str, Any]]:
     # Older databases can contain multiple IDs for one machine. Show and
     # schedule only the registration that is currently responsible for it.
     rows = conn.execute("""
@@ -644,13 +696,16 @@ def _workers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """)
     nodes: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if row["protocol"] < minimum_protocol or (allowed_ids is not None and row["worker_id"] not in allowed_ids):
+            continue
         worker = _decode_worker(row)
         if worker:
             nodes.setdefault(worker["hostname"].strip().casefold(), worker)
     return sorted(nodes.values(), key=lambda w: (w["status"] != "ONLINE", w["hostname"]))
 
 
-def lease_job_for_worker(worker_id: str, protocol: int = 1) -> dict[str, Any] | None:
+def lease_job_for_worker(worker_id: str, protocol: int = 1, *, allowed_ids: frozenset[str] | None = None,
+                         minimum_protocol: int = 1, allow_custom: bool = False) -> dict[str, Any] | None:
     """Choose globally, commit only the caller's match under the SQLite writer lock."""
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -664,11 +719,14 @@ def lease_job_for_worker(worker_id: str, protocol: int = 1) -> dict[str, Any] | 
             # Polling never makes a missing hardware report fresh.
             conn.execute("UPDATE workers SET poll_at=? WHERE worker_id=?", (now, worker_id))
             waiting = [_decode_job(row) for row in conn.execute(
-                "SELECT * FROM jobs WHERE status='QUEUED' AND cancel_requested=0 AND input_zip_path<>''"
+                """SELECT j.* FROM jobs j JOIN users u ON u.username=j.submit_user
+                   WHERE u.is_active=1 AND j.status='QUEUED' AND j.cancel_requested=0 AND j.input_zip_path<>''
+                   AND (j.solver<>'custom' OR (?=1 AND u.role='admin' AND j.solver_mode IN ('auto','real')))""",
+                (allow_custom,),
             )]
             if not waiting:
                 return None
-            nodes = _workers(conn)
+            nodes = _workers(conn, allowed_ids=allowed_ids, minimum_protocol=minimum_protocol)
             picks = placement.plan(waiting, nodes, _active_jobs(conn), now)
             chosen = next((job for job in waiting if picks.get(job["job_id"]) == worker_id), None)
             if chosen is None:
@@ -702,9 +760,9 @@ def lease_job_for_worker(worker_id: str, protocol: int = 1) -> dict[str, Any] | 
             return result
 
 
-def _assert_attempt(row: sqlite3.Row, execution_id: str, worker_id: str | None = None) -> str:
+def _assert_attempt(row: sqlite3.Row, execution_id: str, worker_id: str) -> str:
     if (row["status"] not in ACTIVE_ALLOC_STATUSES or row["execution_id"] != execution_id
-            or (worker_id is not None and row["assigned_worker_id"] != worker_id)):
+            or row["assigned_worker_id"] != worker_id):
         raise DispatchConflict("执行编号、执行节点或任务状态已变化")
     return row["reconcile_from"] if row["status"] == "RECONCILING" else row["status"]
 
@@ -719,7 +777,7 @@ def _resume(conn: sqlite3.Connection, row: sqlite3.Row, phase: str) -> None:
 
 
 def _record_job_contact(conn: sqlite3.Connection, job_id: int, execution_id: str,
-                        worker_id: str | None = None) -> tuple[sqlite3.Row, str] | None:
+                        worker_id: str) -> tuple[sqlite3.Row, str] | None:
     """Log batches and execution heartbeats share the same ownership and recovery checks."""
     row = conn.execute(
         """SELECT job_id, status, reconcile_from, execution_id, cancel_requested, assigned_worker_id,
@@ -733,16 +791,17 @@ def _record_job_contact(conn: sqlite3.Connection, job_id: int, execution_id: str
     return row, phase
 
 
-def input_for_execution(job_id: int, execution_id: str) -> str | None:
+def input_for_execution(job_id: int, execution_id: str, *, worker_id: str) -> str | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             return None
-        _assert_attempt(row, execution_id)
+        _assert_attempt(row, execution_id, worker_id)
         return row["input_zip_path"]
 
 
-def mark_job_started(job_id: int, worker_id: str, execution_id: str = "") -> dict[str, Any] | None:
+def mark_job_started(job_id: int, worker_id: str, execution_id: str = "", *,
+                     allow_custom: bool = False) -> dict[str, Any] | None:
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         with conn:
@@ -754,6 +813,11 @@ def mark_job_started(job_id: int, worker_id: str, execution_id: str = "") -> dic
                 raise DispatchConflict("该任务已确认启动，不可再次启动")
             if row["cancel_requested"]:
                 return _decode_job(row)
+            if row["solver"] == "custom":
+                if (not allow_custom or row["solver_mode"] not in ("auto", "real") or not conn.execute(
+                    "SELECT 1 FROM users WHERE username=? AND is_active=1 AND role='admin'", (row["submit_user"],),
+                ).fetchone()):
+                    raise CustomCommandsDisabled("自定义命令未获执行许可")
             _resume(conn, row, "RUNNING")
             conn.execute("UPDATE jobs SET started_at=? WHERE job_id=?", (time.time(), job_id))
             log_job_event(conn, job_id, "RUNNING", f"Execution started on {row['assigned_worker_host']}")
@@ -828,12 +892,13 @@ def resolve_execution(job_id: int, action: str, reconcile_at: float, admin: str)
             return _decode_job(conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
 
 
-def append_job_logs(job_id: int, lines: list[dict[str, Any]], execution_id: str = "") -> dict[str, Any] | None:
+def append_job_logs(job_id: int, lines: list[dict[str, Any]], execution_id: str = "", *,
+                    worker_id: str) -> dict[str, Any] | None:
     now = time.time()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            contact = _record_job_contact(conn, job_id, execution_id)
+            contact = _record_job_contact(conn, job_id, execution_id, worker_id)
             if contact is None:
                 conn.execute("ROLLBACK")
                 return None
@@ -869,16 +934,16 @@ def append_job_logs(job_id: int, lines: list[dict[str, Any]], execution_id: str 
             raise
 
 
-def begin_result_writeback(job_id: int, execution_id: str = "") -> bool:
+def begin_result_writeback(job_id: int, execution_id: str = "", *, worker_id: str) -> bool:
     """Serialize result publication against cancel_job before writing any operator files."""
     with get_conn() as conn:
         changed = conn.execute(
             """
             UPDATE jobs SET status='STAGE_OUT', reconcile_from=NULL, reconcile_at=NULL, contact_at=?
-            WHERE job_id=? AND execution_id=? AND cancel_requested=0 AND
+            WHERE job_id=? AND execution_id=? AND assigned_worker_id=? AND cancel_requested=0 AND
                   (status='RUNNING' OR (status='RECONCILING' AND reconcile_from='RUNNING'))
             """,
-            (time.time(), job_id, execution_id),
+            (time.time(), job_id, execution_id, worker_id),
         )
         return changed.rowcount == 1
 
@@ -890,6 +955,8 @@ def set_job_result_archive(
     return_status: str,
     writeback_detail: str = "",
     execution_id: str = "",
+    *,
+    worker_id: str,
 ) -> dict[str, Any] | None:
     now = time.time()
     with get_conn() as conn:
@@ -899,7 +966,7 @@ def set_job_result_archive(
             if row is None:
                 conn.execute("ROLLBACK")
                 return None
-            if _assert_attempt(row, execution_id) != "STAGE_OUT":
+            if _assert_attempt(row, execution_id, worker_id) != "STAGE_OUT":
                 raise DispatchConflict("此执行不能回写结果")
             _resume(conn, row, "STAGE_OUT")
             returned_at = now if return_status == "WRITTEN_BACK" else row["returned_at"]
@@ -909,6 +976,7 @@ def set_job_result_archive(
                     status = CASE WHEN status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') THEN status ELSE 'STAGE_OUT' END,
                     result_zip_path = ?,
                     returned_files_json = ?,
+                    result_count = ?,
                     return_status = ?,
                     returned_at = ?
                 WHERE job_id = ?
@@ -916,6 +984,7 @@ def set_job_result_archive(
                 (
                     result_zip_path,
                     json.dumps(returned_files, ensure_ascii=False),
+                    len(returned_files),
                     return_status,
                     returned_at,
                     job_id,
@@ -1095,8 +1164,9 @@ def acknowledge_job_return(job_id: int, return_status: str = "PULLED_BY_CLI", pu
                 conn.execute("ROLLBACK")
                 return None
             conn.execute(
-                "UPDATE jobs SET return_status = ?, returned_at = ? WHERE job_id = ?",
-                (return_status, now, job_id),
+                """UPDATE jobs SET return_status=?, returned_at=?,
+                   result_zip_path=CASE WHEN ? THEN '' ELSE result_zip_path END WHERE job_id=?""",
+                (return_status, now, purged_staging, job_id),
             )
             log_job_event(
                 conn,
@@ -1117,15 +1187,60 @@ def diagnose_queue_reason(job: dict[str, Any], workers: list[dict[str, Any]],
     return placement.reason(job, workers, active or [], time.time())
 
 
+def _set_queue_reasons(conn: sqlite3.Connection, jobs: list[dict[str, Any]]) -> None:
+    # Match the ownership and node policy used to actually grant leases.
+    from . import worker_auth
+
+    waiting = []
+    for job in jobs:
+        job["queue_reason"] = ""
+        if job["status"] == "QUEUED":
+            waiting.append(job)
+    if not waiting:
+        return
+    owners = {j["submit_user"] for j in waiting}
+    placeholders = ",".join("?" for _ in owners)
+    roles = dict(conn.execute(
+        f"SELECT username, role FROM users WHERE is_active=1 AND username IN ({placeholders})", tuple(owners)
+    ))
+    workers = _workers(conn, allowed_ids=worker_auth.configured_worker_ids(),
+                       minimum_protocol=1 if worker_auth.allow_legacy_protocol() else 2)
+    active = _active_jobs(conn)
+    for job in waiting:
+        role = roles.get(job["submit_user"])
+        if not role:
+            reason = "提交账号已停用或不存在，暂停派发"
+        elif job["solver"] == "custom" and (
+            role != "admin" or os.getenv("JOBQUEUE_ALLOW_CUSTOM") != "1" or job["solver_mode"] not in ("auto", "real")
+        ):
+            reason = "自定义命令未获授权，暂停派发"
+        else:
+            reason = diagnose_queue_reason(job, workers, active)
+        job["queue_reason"] = reason
+
+
 def get_job(job_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         job = _decode_job(row)
-        if job and job["status"] == "QUEUED":
-                job["queue_reason"] = diagnose_queue_reason(job, _workers(conn), _active_jobs(conn))
-        elif job:
-            job["queue_reason"] = ""
+        if job:
+            _set_queue_reasons(conn, [job])
         return job
+
+
+# Polls must not materialize one large manifest per historical job per client.
+# Older jobs without a cached total still need their manifest for placement.
+_SUMMARY_COLUMNS = """
+    job_id, job_name, submit_user, operator_host, operator_dir, submit_mode, queue, priority,
+    solver, solver_mode, solver_version, entry_file, req_cores, req_ram_gb, target_host, preferred_host,
+    return_mode, timeout_sec, status, return_status, assigned_worker_id, assigned_worker_host,
+    exit_code, error_message, cleanup_verified, cleanup_detail, cancel_requested, retry_count,
+    created_at, dispatched_at, started_at, finished_at, returned_at, blocked_worker_id, blocked_until,
+    contact_at, reconcile_from, reconcile_at, input_zip_path, input_total_bytes, result_count,
+    result_zip_path <> '' AS has_result_zip,
+    CASE WHEN status='QUEUED' AND input_total_bytes IS NULL THEN input_manifest_json ELSE '{}' END AS input_manifest_json,
+    CASE WHEN result_count IS NULL THEN returned_files_json ELSE '[]' END AS returned_files_json
+"""
 
 
 def list_jobs(
@@ -1135,6 +1250,7 @@ def list_jobs(
     solver: str | None = None,
     limit: int = 100,
     job_name: str | None = None,
+    summary: bool = False,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -1153,23 +1269,22 @@ def list_jobs(
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(max(1, min(500, limit)))
+    columns = _SUMMARY_COLUMNS if summary else "*"
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM jobs {where_sql} ORDER BY job_id DESC LIMIT ?",
+            f"SELECT {columns} FROM jobs {where_sql} ORDER BY job_id DESC LIMIT ?",
             params,
         ).fetchall()
-        jobs = [_decode_job(r) for r in rows]
-        if any(j and j["status"] == "QUEUED" for j in jobs):
-            workers = _workers(conn)
-            active = _active_jobs(conn)
-            for j in jobs:
-                if j:
-                    j["queue_reason"] = diagnose_queue_reason(j, workers, active) if j["status"] == "QUEUED" else ""
-        else:
-            for j in jobs:
-                if j:
-                    j["queue_reason"] = ""
-        return [j for j in jobs if j]
+        jobs = [job for row in rows if (job := _decode_job(row)) is not None]
+        _set_queue_reasons(conn, jobs)
+        if summary:
+            for job in jobs:
+                files = job.pop("returned_files")
+                job["returned_file_count"] = job.pop("result_count") or len(files)
+                job["has_result_zip"] = bool(job["has_result_zip"])
+                job.pop("input_zip_path")
+                job.pop("input_manifest")
+        return jobs
 
 
 def get_job_logs(job_id: int, after_id: int = 0, limit: int = 1000) -> list[dict[str, Any]]:
@@ -1255,11 +1370,134 @@ def get_cluster_overview(workers: list[dict[str, Any]] | None = None) -> dict[st
 # ---------------------------------------------------------------------------
 
 
+PASSWORD_ATTEMPT_WINDOW_SEC = 300
+PASSWORD_ATTEMPTS_PER_ACCOUNT = 8
+PASSWORD_ATTEMPTS_PER_SOURCE = 60
+PasswordAttemptReservation = list[tuple[str, str, float]]
+
+
+def _audit_account(
+    conn: sqlite3.Connection, action: str, *, actor: int | None = None, target: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO account_audit(ts, action, actor_user_id, target_user_id) VALUES (?, ?, ?, ?)",
+        (time.time(), action, actor, target),
+    )
+
+
+def _replace_user_credentials(
+    conn: sqlite3.Connection, user_id: int, new_password_hash: str | None = None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE users
+        SET password_hash = COALESCE(?, password_hash), api_token = ?,
+            credentials_version = credentials_version + 1
+        WHERE user_id = ?
+        """,
+        (new_password_hash, auth.generate_api_token(), user_id),
+    )
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def _initialize_accounts(conn: sqlite3.Connection) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "credentials_version" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN credentials_version INTEGER NOT NULL DEFAULT 0")
+        session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "credentials_version" not in session_columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN credentials_version INTEGER NOT NULL DEFAULT 0")
+        if "last_seen_at" not in session_columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN last_seen_at REAL NOT NULL DEFAULT 0")
+            conn.execute("UPDATE sessions SET last_seen_at = created_at")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen_at)")
+
+        has_accounts = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+        admin_pass = os.environ.get("JOBQUEUE_ADMIN_PASS", "")
+        if not has_accounts:
+            error = auth.new_password_error(admin_pass)
+            if error:
+                raise RuntimeError(f"首次启动请设置 JOBQUEUE_ADMIN_PASS。{error}")
+            admin_user = os.environ.get("JOBQUEUE_ADMIN_USER", "admin").strip() or "admin"
+            if not auth.USERNAME_RE.fullmatch(admin_user):
+                raise RuntimeError("JOBQUEUE_ADMIN_USER 需为 2-32 位字母、数字、下划线、点或短横线")
+            cursor = conn.execute(
+                """
+                INSERT INTO users (username, display_name, password_hash, role, api_token, created_at)
+                VALUES (?, '系统管理员', ?, 'admin', ?, ?)
+                """,
+                (admin_user, auth.hash_password(admin_pass), auth.generate_api_token(), time.time()),
+            )
+            _audit_account(conn, "admin_seeded", target=cursor.lastrowid)
+            return
+
+        seed_admin = conn.execute("SELECT password_hash FROM users WHERE user_id = 1 AND role = 'admin'").fetchone()
+        if seed_admin is not None and auth.verify_password("admin123", seed_admin["password_hash"]):
+            error = auth.new_password_error(admin_pass)
+            if error:
+                raise RuntimeError(f"初始管理员仍使用内置默认密码。请设置新的 JOBQUEUE_ADMIN_PASS 后重新启动。{error}")
+            _replace_user_credentials(conn, 1, auth.hash_password(admin_pass))
+            _audit_account(conn, "legacy_admin_password_replaced", target=1)
+
+
+def reserve_password_attempt(scope: str, account: str, source: str) -> tuple[int, PasswordAttemptReservation]:
+    """Reserve capacity before password verification so simultaneous attempts share the limit."""
+    limits = (
+        (scope + "_account", account, PASSWORD_ATTEMPTS_PER_ACCOUNT),
+        (scope + "_source", source, PASSWORD_ATTEMPTS_PER_SOURCE),
+    )
+    with get_conn() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        conn.execute("DELETE FROM password_attempt_limits WHERE expires_at <= ?", (now,))
+        retry_after = 0
+        for key, subject, maximum in limits:
+            row = conn.execute(
+                "SELECT expires_at, attempts FROM password_attempt_limits WHERE scope = ? AND subject = ?",
+                (key, subject),
+            ).fetchone()
+            if row is not None and row["attempts"] >= maximum:
+                retry_after = max(retry_after, ceil(row["expires_at"] - now))
+        if retry_after:
+            return retry_after, []
+        reservation = []
+        for key, subject, _ in limits:
+            row = conn.execute(
+                """
+                INSERT INTO password_attempt_limits(scope, subject, expires_at, attempts) VALUES (?, ?, ?, 1)
+                ON CONFLICT(scope, subject) DO UPDATE SET attempts = attempts + 1
+                RETURNING expires_at
+                """,
+                (key, subject, now + PASSWORD_ATTEMPT_WINDOW_SEC),
+            ).fetchone()
+            reservation.append((key, subject, row["expires_at"]))
+        return 0, reservation
+
+
+def _release_password_attempt(conn: sqlite3.Connection, reservation: PasswordAttemptReservation) -> None:
+    conn.executemany(
+        """
+        UPDATE password_attempt_limits SET attempts = attempts - 1
+        WHERE scope = ? AND subject = ? AND expires_at = ? AND attempts > 0
+        """,
+        reservation,
+    )
+
+
+def audit_password_failure(action: str, user_id: int | None) -> None:
+    with get_conn() as conn:
+        _audit_account(conn, action, target=user_id)
+
+
 def _decode_user(row: sqlite3.Row | None, *, include_api_token: bool = False) -> dict[str, Any] | None:
     if row is None:
         return None
     d = dict(row)
     d.pop("password_hash", None)
+    d.pop("credentials_version", None)
+    d.pop("last_seen_at", None)
     if not include_api_token:
         d.pop("api_token", None)
     d["is_active"] = bool(d.get("is_active", 1))
@@ -1272,29 +1510,26 @@ def create_user(
     display_name: str,
     password_hash: str,
     role: str,
-    api_token: str,
     default_operator_host: str = "",
+    actor: auth.Credential | None = None,
 ) -> dict[str, Any]:
-    now = time.time()
-    with get_conn() as conn:
+    with get_conn() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            cur = conn.execute(
-                """
-                INSERT INTO users (
-                    username, display_name, password_hash, role, api_token,
-                    default_operator_host, is_active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                """,
-                (username, display_name, password_hash, role, api_token, default_operator_host, now),
-            )
-            uid = int(cur.lastrowid)
-            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_user(row, include_api_token=True)  # type: ignore[return-value]
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        actor_id = _authorized_user(conn, actor, admin=True)["user_id"] if actor is not None else None
+        if conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
+            raise UsernameTaken("用户名已存在")
+        cur = conn.execute(
+            """
+            INSERT INTO users (
+                username, display_name, password_hash, role, api_token, default_operator_host, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (username, display_name, password_hash, role, auth.generate_api_token(), default_operator_host, time.time()),
+        )
+        uid = int(cur.lastrowid)
+        _audit_account(conn, "account_created", actor=actor_id, target=uid)
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+        return _decode_user(row)  # type: ignore[return-value]
 
 
 def get_user_auth_row(username: str) -> dict[str, Any] | None:
@@ -1310,63 +1545,87 @@ def get_user_by_id(user_id: int, *, include_api_token: bool = False) -> dict[str
         return _decode_user(row, include_api_token=include_api_token)
 
 
-def get_user_by_api_token(api_token: str) -> dict[str, Any] | None:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE api_token = ? AND is_active = 1",
-            (api_token,),
+def _credential_row(conn: sqlite3.Connection, credential: auth.Credential, now: float) -> sqlite3.Row | None:
+    if credential.kind == "api":
+        return conn.execute(
+            "SELECT * FROM users WHERE api_token = ? AND is_active = 1", (credential.value,),
         ).fetchone()
-        return _decode_user(row, include_api_token=True)
+    return conn.execute(
+        """
+        SELECT u.*, s.last_seen_at
+        FROM sessions s JOIN users u ON s.user_id = u.user_id
+        WHERE s.token_hash = ? AND s.expires_at > ? AND s.last_seen_at > ?
+          AND s.credentials_version = u.credentials_version AND u.is_active = 1
+        """,
+        (credential.value, now, now - auth.SESSION_IDLE_SEC),
+    ).fetchone()
 
 
-def get_user_by_session_hash(token_hash: str) -> dict[str, Any] | None:
-    now = time.time()
+def _authorized_user(
+    conn: sqlite3.Connection, credential: auth.Credential, *, admin: bool = False,
+) -> sqlite3.Row:
+    row = _credential_row(conn, credential, time.time())
+    if row is None:
+        raise AuthenticationChanged
+    if admin and row["role"] != "admin":
+        raise AdministratorRequired
+    return row
+
+
+def authenticate_user(credential: auth.Credential, *, refresh_session: bool = False) -> dict[str, Any] | None:
     with get_conn() as conn:
-        row = conn.execute(
-            """
-            SELECT u.*
-            FROM sessions s
-            JOIN users u ON s.user_id = u.user_id
-            WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1
-            """,
-            (token_hash, now),
-        ).fetchone()
-        return _decode_user(row, include_api_token=True)
+        now = time.time()
+        row = _credential_row(conn, credential, now)
+        if row is not None and credential.kind != "api" and refresh_session:
+            cutoff = now - auth.SESSION_TOUCH_INTERVAL_SEC
+            if row["last_seen_at"] <= cutoff:
+                conn.execute(
+                    "UPDATE sessions SET last_seen_at = ? WHERE token_hash = ? AND last_seen_at <= ?",
+                    (now, credential.value, cutoff),
+                )
+        return _decode_user(row)
 
 
 def record_user_login_and_session(
     *,
     user_id: int,
+    credentials_version: int,
     token_hash: str,
-    expires_at: float,
     user_agent: str = "",
+    include_api_token: bool = False,
+    reservation: PasswordAttemptReservation | None = None,
 ) -> dict[str, Any] | None:
-    now = time.time()
-    with get_conn() as conn:
+    with get_conn() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute("UPDATE users SET last_login_at = ? WHERE user_id = ?", (now, user_id))
-            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
-            conn.execute(
-                "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
-                (token_hash, user_id, now, expires_at, user_agent[:200]),
-            )
-            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_user(row, include_api_token=True)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None or not row["is_active"] or row["credentials_version"] != credentials_version:
+            _audit_account(conn, "login_credentials_changed", target=user_id)
+            return None
+        now = time.time()
+        conn.execute("UPDATE users SET last_login_at = ? WHERE user_id = ?", (now, user_id))
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?", (now, now - auth.SESSION_IDLE_SEC))
+        conn.execute(
+            """
+            INSERT INTO sessions(token_hash, user_id, created_at, expires_at, last_seen_at, credentials_version, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (token_hash, user_id, now, now + auth.SESSION_TTL_SEC, now, credentials_version, user_agent[:200]),
+        )
+        if reservation is not None:
+            _release_password_attempt(conn, reservation)
+        _audit_account(conn, "login_succeeded", actor=user_id, target=user_id)
+        user = _decode_user(row, include_api_token=include_api_token)
+        assert user is not None
+        user["last_login_at"] = now
+        return user
 
 
 def delete_session(token_hash: str) -> None:
-    with get_conn() as conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-
-
-def delete_user_sessions(user_id: int) -> None:
-    with get_conn() as conn:
-        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    with get_conn() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        deleted = conn.execute("DELETE FROM sessions WHERE token_hash = ? RETURNING user_id", (token_hash,)).fetchone()
+        if deleted is not None:
+            _audit_account(conn, "logout", actor=deleted["user_id"], target=deleted["user_id"])
 
 
 def list_users() -> list[dict[str, Any]]:
@@ -1388,94 +1647,127 @@ def list_users() -> list[dict[str, Any]]:
 
 
 def update_user_profile(
-    user_id: int,
+    credential: auth.Credential,
     *,
     display_name: str | None = None,
     default_operator_host: str | None = None,
 ) -> dict[str, Any] | None:
-    with get_conn() as conn:
+    with get_conn() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return None
-            new_disp = display_name if display_name is not None else row["display_name"]
-            new_host = default_operator_host if default_operator_host is not None else row["default_operator_host"]
-            conn.execute(
-                "UPDATE users SET display_name = ?, default_operator_host = ? WHERE user_id = ?",
-                (new_disp, new_host, user_id),
-            )
-            updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_user(updated, include_api_token=True)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        row = _authorized_user(conn, credential)
+        user_id = row["user_id"]
+        new_disp = display_name if display_name is not None else row["display_name"]
+        new_host = default_operator_host if default_operator_host is not None else row["default_operator_host"]
+        conn.execute(
+            "UPDATE users SET display_name = ?, default_operator_host = ? WHERE user_id = ?",
+            (new_disp, new_host, user_id),
+        )
+        _audit_account(conn, "profile_updated", actor=user_id, target=user_id)
+        updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return _decode_user(updated)
 
 
-def update_user_password(user_id: int, new_password_hash: str) -> bool:
-    with get_conn() as conn:
-        cur = conn.execute("UPDATE users SET password_hash = ? WHERE user_id = ?", (new_password_hash, user_id))
-        return cur.rowcount > 0
-
-
-def rotate_user_api_token(user_id: int, new_api_token: str) -> dict[str, Any] | None:
-    with get_conn() as conn:
+def update_user_password(
+    credential: auth.Credential,
+    credentials_version: int,
+    new_password_hash: str,
+    reservation: PasswordAttemptReservation,
+) -> None:
+    with get_conn() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            cur = conn.execute("UPDATE users SET api_token = ? WHERE user_id = ?", (new_api_token, user_id))
-            if cur.rowcount == 0:
-                conn.execute("ROLLBACK")
-                return None
-            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            conn.execute("COMMIT")
-            return _decode_user(row, include_api_token=True)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        row = _authorized_user(conn, credential)
+        if row["credentials_version"] != credentials_version:
+            raise AuthenticationChanged
+        user_id = row["user_id"]
+        _replace_user_credentials(conn, user_id, new_password_hash)
+        _release_password_attempt(conn, reservation)
+        _audit_account(conn, "password_changed", actor=user_id, target=user_id)
+
+
+def reveal_user_api_token(
+    credential: auth.Credential, credentials_version: int, reservation: PasswordAttemptReservation,
+) -> str:
+    with get_conn() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _authorized_user(conn, credential)
+        if row["credentials_version"] != credentials_version:
+            raise AuthenticationChanged
+        user_id = row["user_id"]
+        _release_password_attempt(conn, reservation)
+        _audit_account(conn, "cli_token_revealed", actor=user_id, target=user_id)
+        return row["api_token"]
+
+
+def rotate_user_api_token(
+    credential: auth.Credential,
+    new_api_token: str,
+    *,
+    credentials_version: int | None = None,
+    reservation: PasswordAttemptReservation | None = None,
+) -> dict[str, Any] | None:
+    with get_conn() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _authorized_user(conn, credential)
+        if credential.kind != "api" and row["credentials_version"] != credentials_version:
+            raise AuthenticationChanged
+        user_id = row["user_id"]
+        conn.execute("UPDATE users SET api_token = ? WHERE user_id = ?", (new_api_token, user_id))
+        if reservation is not None:
+            _release_password_attempt(conn, reservation)
+        _audit_account(conn, "cli_token_rotated", actor=user_id, target=user_id)
+        return _decode_user(row)
 
 
 def admin_update_user(
     user_id: int,
     *,
+    actor: auth.Credential,
     role: str | None = None,
     is_active: bool | None = None,
     display_name: str | None = None,
     new_password_hash: str | None = None,
-    rotated_token_on_disable: str | None = None,
 ) -> dict[str, Any] | None:
-    with get_conn() as conn:
+    with get_conn() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return None
-            next_role = role if role is not None else row["role"]
-            next_active = (1 if is_active else 0) if is_active is not None else row["is_active"]
-            next_disp = display_name if display_name is not None else row["display_name"]
-            next_pw = new_password_hash if new_password_hash is not None else row["password_hash"]
-            next_tok = rotated_token_on_disable if (is_active is False and rotated_token_on_disable) else row["api_token"]
-            conn.execute(
-                """
-                UPDATE users
-                SET role = ?, is_active = ?, display_name = ?, password_hash = ?, api_token = ?
-                WHERE user_id = ?
-                """,
-                (next_role, next_active, next_disp, next_pw, next_tok, user_id),
-            )
-            if is_active is False:
-                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-            updated = conn.execute(
-                """
-                SELECT u.*, (SELECT COUNT(*) FROM jobs j WHERE j.submit_user = u.username) AS job_count
-                FROM users u WHERE u.user_id = ?
-                """,
-                (user_id,),
+        actor_id = _authorized_user(conn, actor, admin=True)["user_id"]
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            return None
+        next_role = role if role is not None else row["role"]
+        next_active = is_active if is_active is not None else bool(row["is_active"])
+        next_disp = display_name if display_name is not None else row["display_name"]
+        if actor_id == user_id and (not next_active or next_role != "admin"):
+            raise AdministratorConflict("不能停用或降级当前登录的管理员账号")
+        if row["role"] == "admin" and row["is_active"] and (next_role != "admin" or not next_active):
+            other_admin = conn.execute(
+                "SELECT 1 FROM users WHERE role = 'admin' AND is_active = 1 AND user_id <> ? LIMIT 1", (user_id,),
             ).fetchone()
-            conn.execute("COMMIT")
-            return _decode_user(updated, include_api_token=False)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+            if other_admin is None:
+                raise AdministratorConflict("必须保留至少一个活跃管理员账号")
+
+        conn.execute(
+            "UPDATE users SET role = ?, is_active = ?, display_name = ? WHERE user_id = ?",
+            (next_role, next_active, next_disp, user_id),
+        )
+        changed_role = next_role != row["role"]
+        changed_active = next_active != bool(row["is_active"])
+        if changed_role or changed_active or new_password_hash is not None:
+            _replace_user_credentials(conn, user_id, new_password_hash)
+        if changed_role:
+            action = "account_promoted" if next_role == "admin" else "account_demoted"
+            _audit_account(conn, action, actor=actor_id, target=user_id)
+        if changed_active:
+            action = "account_enabled" if next_active else "account_disabled"
+            _audit_account(conn, action, actor=actor_id, target=user_id)
+        if new_password_hash is not None:
+            _audit_account(conn, "password_reset", actor=actor_id, target=user_id)
+        if next_disp != row["display_name"]:
+            _audit_account(conn, "profile_updated", actor=actor_id, target=user_id)
+        updated = conn.execute(
+            """
+            SELECT u.*, (SELECT COUNT(*) FROM jobs j WHERE j.submit_user = u.username) AS job_count
+            FROM users u WHERE u.user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+        return _decode_user(updated)

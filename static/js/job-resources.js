@@ -9,6 +9,7 @@
 
   function create() {
     let configured = null, accepted = null, measured = null;
+    const samples = [];
     function ingest({ line, stream, ts }) {
       if (stream === "resources") {
         let sample;
@@ -21,12 +22,15 @@
           peak: value(sample.peak_memory_gb), total: value(sample.total_ram_gb),
           kind: sample.memory_kind,
         };
+        samples.push(measured);
+        if (samples.length > 90) samples.shift();
         return;
       }
       if (typeof line !== "string") return;
       if (/^\[Worker [^\]]+\] Preparing isolated scratch:/i.test(line)) {
         // The same job may be dispatched again after a preflight failure.
         configured = accepted = measured = null;
+        samples.length = 0;
         return;
       }
       const echo = line.match(/^\s*(?:\[AEDT\]\s*)?(?:\[info\]\s*)?localhost\s+RAM:\s*([\d.]+)\s*%,\s*(\d+)\s+cores?\b/i);
@@ -39,7 +43,7 @@
     }
     function snapshot(job) {
       const reserved = reservedStates.has(job.status) && Boolean(job.assigned_worker_host);
-      return { reserved, configured, accepted, measured };
+      return { reserved, configured, accepted, measured, samples: samples.slice() };
     }
     return { ingest, snapshot };
   }

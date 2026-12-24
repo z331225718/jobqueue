@@ -7,6 +7,8 @@ import zipfile
 
 import pytest
 
+from cluster_helpers import worker_headers
+
 from test_dispatch_protocol import api, db, lease, lose_contact, machine
 from server import via_receipt
 
@@ -30,8 +32,8 @@ def start(api, **kwargs):
     lease_row = lease(api, "lab")
     assert lease_row["job_id"] == job["job_id"]
     url = f"/api/jobs/{job['job_id']}"
-    key = {"execution_id": lease_row["execution_id"]}
-    api.post(url + "/started", params=key, json={"worker_id": "lab"}).raise_for_status()
+    key = worker_headers("lab", lease_row["execution_id"])
+    api.post(url + "/started", headers=key, json={"worker_id": "lab"}).raise_for_status()
     summary = dict(job_id=job["job_id"], solver="ansys", status="SUCCEEDED", exit_code=0,
                    execution_engine="REAL" if job["solver_mode"] == "real" else "PROTOTYPE_MOCK")
     return url, key, summary
@@ -47,7 +49,7 @@ def publish(api, url, key, summary, outputs=None):
             outputs = {"Initial.aedtresults/solution.bin": b"synthetic"}
         for name, data in outputs.items():
             archive.writestr(name, data)
-    r = api.post(url + "/result", params=key, files={"archive": ("result.zip", buf.getvalue())})
+    r = api.post(url + "/result", headers=key, files={"archive": ("result.zip", buf.getvalue())})
     r.raise_for_status()
     return r.json()["job"]
 
@@ -55,7 +57,7 @@ def publish(api, url, key, summary, outputs=None):
 def complete(api, url, key, **changes):
     data = dict(worker_id="lab", status="SUCCEEDED", exit_code=0, cleanup_verified=True)
     data.update(changes)
-    r = api.post(url + "/complete", params=key, json=data)
+    r = api.post(url + "/complete", headers=key, json=data)
     r.raise_for_status()
     return r.json()["job"]
 
@@ -83,9 +85,9 @@ def test_checked_success_survives_reconnect_and_lost_ack(api, mode):
     assert complete(api, url, key) == result
     assert db.list_workers()[0]["cleaned_jobs_count"] == 1
     assert len([x for x in api.get(url).json()["events"] if x["event"] == "SUCCEEDED"]) == 1
-    for params, wid in (({"execution_id": "stale"}, "lab"), (key, "other")):
-        r = api.post(url + "/complete", params=params, json=dict(worker_id=wid, status="SUCCEEDED", exit_code=0))
-        assert r.status_code == 409
+    for headers, wid, status in ((worker_headers("lab", "stale"), "lab", 409), (key, "other", 403)):
+        r = api.post(url + "/complete", headers=headers, json=dict(worker_id=wid, status="SUCCEEDED", exit_code=0))
+        assert r.status_code == status
 
 
 @pytest.mark.parametrize("code", [None, False, "0", 0.0, 123, 2**63])
@@ -167,7 +169,7 @@ def test_publication_must_still_match_registered_files(api, fault, monkeypatch):
 
 def test_broken_upload_allows_worker_to_report_failure(api):
     url, key, _ = start(api)
-    r = api.post(url + "/result", params=key, files={"archive": ("result.zip", b"broken")})
+    r = api.post(url + "/result", headers=key, files={"archive": ("result.zip", b"broken")})
     assert r.status_code == 400 and "VIA_RECEIPT_INVALID[archive]" in r.json()["detail"]
     assert api.get(url).json()["job"]["status"] == "RUNNING"
     failed = complete(api, url, key, status="FAILED", exit_code=None, error_message="upload failed")

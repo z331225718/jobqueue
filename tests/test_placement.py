@@ -130,6 +130,51 @@ def test_production_hfss_never_falls_back_to_mock_or_wrong_solver(job):
     assert not plan([dict(job, solver_version="2025.2")], [worker()], [], NOW)
 
 
+@pytest.mark.parametrize("solver,exe,required", [
+    ("ansys", r"C:\Ansys Inc\v261\AnsysEM\ansysedt.exe", "2026.1"),
+    ("ansys", r"D:\AnsysEM\v232\Win64\ansysedt.exe", "2023.2"),
+    ("ads", r"C:\Program Files\Keysight\ADS2027\bin\hpeesofsim.exe", "2027"),
+    ("sigrity", r"C:\Cadence\Sigrity2024.0\tools\bin\PowerSI.exe", "2024.0"),
+])
+def test_missing_reported_version_is_inferred_from_exe_path(job, solver, exe, required):
+    node = worker(solvers={solver: {"installed": True, "exe": exe}})
+    task = dict(job, solver=solver, solver_version=required)
+    assert plan([task], [node], [], NOW) == {1: "one"}
+
+
+@pytest.mark.parametrize("solver,exe,required,found", [
+    ("ansys", r"C:\Ansys Inc\v232\AnsysEM\ansysedt.exe", "2026.1", "2023.2"),
+    ("ads", r"C:\Program Files\Keysight\ADS2027\bin\hpeesofsim.exe", "2026", "2027"),
+    ("sigrity", r"C:\Cadence\Sigrity2024.0\tools\bin\PowerSI.exe", "2023.1", "2024.0"),
+])
+def test_inferred_version_mismatch_is_still_rejected(job, solver, exe, required, found):
+    node = worker(solvers={solver: {"installed": True, "exe": exe}})
+    task = dict(job, solver=solver, solver_version=required)
+    assert not plan([task], [node], [], NOW)
+    message = reason(task, [node], [], NOW)
+    assert f"当前版本 {found}" in message
+
+
+def test_reported_version_takes_precedence_over_exe_path(job):
+    node = worker(solvers={"ansys": {
+        "installed": True, "version": "2025.2", "exe": r"C:\Ansys Inc\v261\AnsysEM\ansysedt.exe",
+    }})
+    task = dict(job, solver_version="2026.1")
+    assert not plan([task], [node], [], NOW)
+    assert "当前版本 2025.2" in reason(task, [node], [], NOW)
+
+
+def test_missing_installed_field_with_exe_is_treated_as_installed(job):
+    inferred = worker(solvers={"ansys": {"exe": r"C:\Ansys Inc\v261\AnsysEM\ansysedt.exe"}})
+    assert plan([job], [inferred], [], NOW) == {1: "one"}
+    assert plan([dict(job, solver="ads", solver_version="2027")], [worker(solvers={
+        "ads": {"exe": r"C:\Program Files\Keysight\ADS2027\bin\hpeesofsim.exe"},
+    })], [], NOW) == {1: "one"}
+    # An explicit installed=False is still respected even if a path was reported.
+    explicit = worker(solvers={"ansys": {"installed": False, "exe": r"C:\Ansys Inc\v261\AnsysEM\ansysedt.exe"}})
+    assert not plan([job], [explicit], [], NOW)
+
+
 def test_reissued_job_requires_fenced_worker_even_for_custom_solver(job):
     task = dict(job, solver="custom")
     assert plan([task], [worker(protocol=1)], [], NOW)

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JobQueue Studio · Windows LAN EDA 分布式仿真调度平台</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=native-folder" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=queue-times" />
 </head>
 <body>
   <!-- ===================================================================== -->
@@ -48,7 +48,7 @@
             </div>
             <div>
               <div class="pillar-title">操作机目录直连 &amp; CLI</div>
-              <div class="pillar-desc">多用户仅需登录操作机或浏览器，任务结束后结果自动写回原工程目录。</div>
+              <div class="pillar-desc">用浏览器或 CLI 提交工程，在任务详情或操作机获取结果。</div>
             </div>
           </div>
           <div class="pillar-item">
@@ -66,7 +66,7 @@
             </div>
             <div>
               <div class="pillar-title">算力节点严格零残留</div>
-              <div class="pillar-desc">隔离沙箱运行，结果回传后立即销毁进程树与临时目录并校验 0 字节残留。</div>
+              <div class="pillar-desc">在临时工作目录处理作业，结果回传后清理进程树和本地临时文件。</div>
             </div>
           </div>
         </div>
@@ -80,7 +80,8 @@
           <p>使用个人账号登录以提交任务、查看日志并管理专属 CLI 令牌</p>
         </div>
 
-        <div class="segmented-tabs" id="authModeTabs">
+        <div class="error-alert hidden" id="authNotice" role="status"></div>
+        <div class="segmented-tabs hidden" id="authModeTabs">
           <button type="button" class="seg-btn active" data-auth-mode="login">账号登录</button>
           <button type="button" class="seg-btn" data-auth-mode="register">注册新工程师</button>
         </div>
@@ -89,18 +90,14 @@
         <form id="loginForm" class="auth-form">
           <div class="field">
             <label for="loginUsername">用户名</label>
-            <input type="text" id="loginUsername" autocomplete="username" placeholder="例如: admin 或 zhangsan" required />
+            <input type="text" id="loginUsername" autocomplete="username" required />
           </div>
           <div class="field">
             <label for="loginPassword">登录密码</label>
             <input type="password" id="loginPassword" autocomplete="current-password" placeholder="输入密码" required />
           </div>
-          <div class="error-alert hidden" id="loginError"></div>
+          <div class="error-alert hidden" id="loginError" role="alert"></div>
           <button type="submit" class="btn btn-primary btn-block" id="loginSubmitBtn">登录工作台</button>
-          <div class="auth-hint-box">
-            <span>初始管理员账号：<code>admin</code> / 密码：<code>admin123</code></span>
-            <button type="button" class="link-btn" id="fillAdminBtn">一键填入</button>
-          </div>
         </form>
 
         <!-- Register Form -->
@@ -120,10 +117,10 @@
             <input type="text" id="regOpHost" placeholder="如: WIN-OP-01" />
           </div>
           <div class="field">
-            <label for="regPassword">设置密码 (至少 6 位)</label>
-            <input type="password" id="regPassword" autocomplete="new-password" placeholder="不少于 6 位字符" required />
+            <label id="regPasswordLabel" for="regPassword">设置密码</label>
+            <input type="password" id="regPassword" autocomplete="new-password" required />
           </div>
-          <div class="error-alert hidden" id="registerError"></div>
+          <div class="error-alert hidden" id="registerError" role="alert"></div>
           <button type="submit" class="btn btn-primary btn-block" id="registerSubmitBtn">创建账号并登录</button>
         </form>
       </div>
@@ -181,13 +178,13 @@
         </button>
 
         <div class="user-card">
-          <div class="user-avatar" id="userAvatarInitials">AD</div>
+          <div class="user-avatar" id="userAvatarInitials"></div>
           <div class="user-meta">
             <div class="user-disp-row">
-              <span class="user-disp" id="userDisplayName">管理员</span>
-              <span class="role-pill" id="userRolePill">ADMIN</span>
+              <span class="user-disp" id="userDisplayName"></span>
+              <span class="role-pill" id="userRolePill"></span>
             </div>
-            <div class="user-handle mono" id="userHandleText">@admin</div>
+            <div class="user-handle mono" id="userHandleText"></div>
           </div>
           <div class="user-actions">
             <button type="button" class="icon-btn" id="openProfileBtn" title="账号与密码设置">
@@ -333,13 +330,13 @@
                   <option value="sigrity">Sigrity</option>
                   <option value="ads">ADS</option>
                   <option value="hspice">HSPICE</option>
-                  <option value="custom">Custom</option>
+                  <option value="custom" id="customSolverFilter" hidden disabled>Custom</option>
                 </select>
               </div>
             </div>
 
             <div class="table-scroll">
-              <table class="data-table">
+              <table class="data-table jobs-table">
                 <thead>
                   <tr>
                     <th>JOBID</th>
@@ -348,12 +345,14 @@
                     <th>资源规格</th>
                     <th>算力节点</th>
                     <th>状态</th>
+                    <th title="主控收到任务的时间，按浏览器本地时区显示">上传时间</th>
+                    <th title="任务完成、失败或取消的时间，按浏览器本地时区显示">结束时间</th>
                     <th>结果回传 &amp; 零残留</th>
                     <th class="text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody id="jobsTableBody">
-                  <tr><td colspan="8" class="empty-cell">暂无仿真任务</td></tr>
+                  <tr><td colspan="10" class="empty-cell">暂无仿真任务</td></tr>
                 </tbody>
               </table>
             </div>
@@ -384,13 +383,13 @@
             </div>
             <div class="onboard-grid">
               <div class="onboard-block">
-                <h4>方式一：下载独立计算节点套件</h4>
-                <p>在目标 Windows 计算机器上解压并双击 <code>start_worker.bat</code>，无需安装第三方包或配置 Python 环境。</p>
-                <a class="btn btn-primary" href="/api/bootstrap/worker_kit.zip">下载 worker_kit.zip</a>
+                <h4>下载独立计算节点套件</h4>
+                <p>在目标 Windows 节点解压套件，将管理员提供的节点密钥设为运行账号的 <code>JOBQUEUE_WORKER_KEY</code>，再运行 <code>start_worker.bat</code>。</p>
+                <button type="button" class="btn btn-primary" id="dlWorkerKitBtn">下载 worker_kit.zip</button>
               </div>
               <div class="onboard-block">
-                <h4>方式二：PowerShell 一键拉取并启动</h4>
-                <p>在计算节点的 PowerShell 终端直接执行以下指令，自动下载最新版本并加入当前集群：</p>
+                <h4>通过 PowerShell 安装并启动</h4>
+                <p>在目标节点的 PowerShell 会话中设置 <code>JOBQUEUE_WORKER_KEY</code> 后执行安装指令。计算节点通过 HTTPS 连接其他机器上的主控。</p>
                 <div class="code-box">
                   <code id="psBootstrapCmd">powershell -ExecutionPolicy Bypass -Command "irm http://127.0.0.1:8000/api/bootstrap/install_worker.ps1 | iex"</code>
                   <button type="button" class="btn btn-xs btn-secondary" id="copyPsCmdBtn">复制</button>
@@ -427,8 +426,9 @@
                   <button type="button" class="btn btn-xs btn-danger" id="rotateTokenBtn">轮换重置</button>
                 </div>
                 <div class="cli-dl-row">
-                  <a class="btn btn-primary" id="dlCliKitBtn" href="/api/bootstrap/cli_kit.zip">下载已预配置令牌的 cli_kit.zip</a>
+                  <button type="button" class="btn btn-primary" id="dlCliKitBtn">下载 cli_kit.zip</button>
                 </div>
+                <p class="muted-sm">解压后在自己的 Windows 账号下运行登录命令。CLI 按操作系统账号和主控地址保存凭据，通过 HTTPS 连接其他机器上的主控。</p>
               </div>
             </div>
 
@@ -440,7 +440,7 @@
                 </div>
               </div>
               <div class="card-pad">
-                <pre class="cli-cheatsheet" id="cliCheatsheet"># 1. 若未下载预配置套件，先在操作机登录一次保存令牌:
+                <pre class="cli-cheatsheet" id="cliCheatsheet"># 1. 在当前操作系统账号下登录主控，保存个人令牌
 python bsub.py login -u engineer --server http://127.0.0.1:8000
 
 # 2. 提交 Ansys AEDT 工程到指定高配节点并等待结果写回原目录:
@@ -514,7 +514,7 @@ bkill 1005</pre>
           <button type="button" class="solver-opt" data-solver="ansys"><span class="solver-badge solver-ansys">ANSYS</span><small>HFSS / AEDT</small></button>
           <button type="button" class="solver-opt" data-solver="sigrity"><span class="solver-badge solver-sigrity">SIGRITY</span><small>PowerSI / PDN</small></button>
           <button type="button" class="solver-opt" data-solver="ads"><span class="solver-badge solver-ads">ADS</span><small>Keysight RF</small></button>
-          <button type="button" class="solver-opt" data-solver="custom"><span class="solver-badge solver-custom">CUSTOM</span><small>批处理脚本</small></button>
+          <button type="button" class="solver-opt hidden" id="customSolverBtn" data-solver="custom" disabled><span class="solver-badge solver-custom">CUSTOM</span><small>批处理脚本</small></button>
         </div>
 
         <div class="sec-lbl" style="margin-top:16px;">2. 工程来源</div>
@@ -655,8 +655,8 @@ bkill 1005</pre>
         <div class="field" style="margin-top:8px;"><label>默认操作机主机名</label><input type="text" id="profOpHost" /></div>
         <button type="button" class="btn btn-secondary btn-sm" id="saveProfileBtn" style="margin-top:10px;">保存资料</button>
         <hr class="divider" />
-        <div class="field"><label>当前密码</label><input type="password" id="profCurPass" /></div>
-        <div class="field" style="margin-top:8px;"><label>新密码 (至少 6 位)</label><input type="password" id="profNewPass" /></div>
+        <div class="field"><label for="profCurPass">当前密码</label><input type="password" id="profCurPass" autocomplete="current-password" required /></div>
+        <div class="field" style="margin-top:8px;"><label id="profNewPassLabel" for="profNewPass">新密码</label><input type="password" id="profNewPass" autocomplete="new-password" required /></div>
         <div class="error-alert hidden" id="profError"></div>
         <button type="button" class="btn btn-primary btn-sm" id="changePassBtn" style="margin-top:10px;">修改登录密码</button>
       </div>
@@ -673,7 +673,7 @@ bkill 1005</pre>
       <div class="modal-body">
         <div class="field"><label>用户名</label><input type="text" id="cuUsername" placeholder="英文/数字/下划线" /></div>
         <div class="field" style="margin-top:8px;"><label>显示姓名</label><input type="text" id="cuDisplayName" placeholder="如: 李四" /></div>
-        <div class="field" style="margin-top:8px;"><label>初始密码 (至少 6 位)</label><input type="password" id="cuPassword" /></div>
+        <div class="field" style="margin-top:8px;"><label id="cuPasswordLabel" for="cuPassword">初始密码</label><input type="password" id="cuPassword" autocomplete="new-password" required /></div>
         <div class="field" style="margin-top:8px;">
           <label>账号角色</label>
           <select id="cuRole"><option value="user" selected>普通工程师 (user)</option><option value="admin">管理员 (admin)</option></select>
@@ -685,6 +685,42 @@ bkill 1005</pre>
         <button type="button" class="btn btn-primary" id="confirmCreateUserBtn">创建用户</button>
       </div>
     </div>
+  </div>
+
+  <!-- API token password confirmation -->
+  <div class="modal-backdrop hidden" id="tokenModal">
+    <form class="modal modal-sm" id="tokenForm" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
+      <div class="modal-hdr">
+        <h3 id="tokenModalTitle">确认当前密码</h3>
+        <button type="button" class="btn-close" data-close="tokenModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label for="tokenPassword">当前密码</label><input type="password" id="tokenPassword" autocomplete="current-password" required /></div>
+        <div class="error-alert hidden" id="tokenError" role="alert"></div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn btn-secondary" data-close="tokenModal">取消</button>
+        <button type="submit" class="btn btn-primary" id="confirmTokenBtn">确认</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Admin reset password modal -->
+  <div class="modal-backdrop hidden" id="resetPasswordModal">
+    <form class="modal modal-sm" id="resetPasswordForm" role="dialog" aria-modal="true" aria-labelledby="resetPasswordTitle">
+      <div class="modal-hdr">
+        <h3 id="resetPasswordTitle">重置密码</h3>
+        <button type="button" class="btn-close" data-close="resetPasswordModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label id="resetPasswordLabel" for="resetPassword">新密码</label><input type="password" id="resetPassword" autocomplete="new-password" required /></div>
+        <div class="error-alert hidden" id="resetPasswordError" role="alert"></div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn btn-secondary" data-close="resetPasswordModal">取消</button>
+        <button type="submit" class="btn btn-primary" id="confirmResetPasswordBtn">重置密码</button>
+      </div>
+    </form>
   </div>
 
   <!-- Slide-over Job Inspector Drawer -->
@@ -701,7 +737,7 @@ bkill 1005</pre>
         </div>
         <div class="drawer-actions">
           <button type="button" class="btn btn-xs btn-danger hidden" id="drawerKillBtn">终止 (bkill)</button>
-          <a class="btn btn-xs btn-primary hidden" id="drawerDownloadZipBtn" href="#">下载结果 ZIP</a>
+          <button type="button" class="btn btn-xs btn-primary hidden" id="drawerDownloadZipBtn">下载结果 ZIP</button>
           <button type="button" class="btn-close" id="closeDrawerBtn">✕</button>
         </div>
       </div>
@@ -783,10 +819,10 @@ bkill 1005</pre>
 
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/js/api.js?v=job-heartbeat"></script>
-  <script src="/static/js/hfss-progress.js"></script>
-  <script src="/static/js/job-resources.js"></script>
+  <script src="/static/js/api.js?v=session-context"></script>
+  <script src="/static/js/hfss-progress.js?v=hfss-v27"></script>
+  <script src="/static/js/job-resources.js?v=activity"></script>
   <script src="/static/js/project-upload.js"></script>
-  <script src="/static/js/app.js?v=job-heartbeat"></script>
+  <script src="/static/js/app.js?v=queue-times"></script>
 </body>
 </html>

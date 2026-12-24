@@ -15,7 +15,7 @@
     users: { title: "用户与权限管理", sub: "管理平台工程师账号、角色权限与启停状态" },
   };
 
-  const state = {
+  const newState = () => ({
     user: null,
     activeView: "dashboard",
     pollTimer: null,
@@ -38,8 +38,18 @@
     drawerPreviewFile: "",
     browseCurrentPath: "",
     browseParentPath: "",
-    tokenRevealed: false,
-  };
+    browseRequest: null,
+    revealedToken: "",
+    tokenPrompt: null,
+    passwordReset: null,
+    navigation: null,
+  });
+  let state = newState();
+  let registrationEnabled = false;
+  let authBusy = false;
+  let historyVersion = 0;
+  let sessionChannel = null;
+  const sessionSignal = "jobqueue-session-changed";
 
   const $ = (id) => document.getElementById(id);
 
@@ -63,6 +73,23 @@
     return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
   }
 
+  function formatJobTime(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return '<span class="muted-sm">—</span>';
+    const date = new Date(ts * 1000);
+    const pad = n => String(n).padStart(2, "0");
+    const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-");
+    const clock = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(":");
+    return `<time class="job-time" datetime="${date.toISOString()}"><span>${day}</span> ${clock}</time>`;
+  }
+
+  function runningTime(job) {
+    if (job.status !== "RUNNING" || !job.started_at || !(job.contact_at >= job.started_at)) return "";
+    // Both timestamps come from the Master. Worker clocks may differ by minutes.
+    const seconds = Math.floor(job.contact_at - job.started_at);
+    return "已运行 " + [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+      .map(n => String(n).padStart(2, "0")).join(":");
+  }
+
   const percent = (value) => Number.isFinite(value) ? `${value.toFixed(1)}%` : "—";
   const gb = (value) => Number.isFinite(value) ? value.toFixed(1) : "—";
 
@@ -75,11 +102,29 @@
   }
 
   async function copyText(txt, label = "已复制到剪贴板") {
+    if (!state.user || !txt) return;
+    const current = state;
     try {
-      await navigator.clipboard.writeText(txt);
-      toast(label);
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(txt);
+      } else {
+        const input = document.createElement("textarea");
+        input.value = txt;
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        const focused = document.activeElement;
+        try {
+          input.select();
+          if (!document.execCommand("copy")) throw new Error();
+        } finally {
+          input.remove();
+          focused?.focus();
+        }
+      }
+      if (state === current) toast(label);
     } catch {
-      toast("复制失败，请手动选中复制", true);
+      if (state === current) toast("复制失败，请手动选中复制", true);
     }
   }
 
@@ -88,12 +133,13 @@
   // -------------------------------------------------------------------------
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("jq_theme", theme);
+    try { localStorage.setItem("jq_theme", theme); } catch {}
     $("themeToggleText").textContent = theme === "dark" ? "切换浅色模式" : "切换深色模式";
   }
 
   function initTheme() {
-    const saved = localStorage.getItem("jq_theme") || "light";
+    let saved;
+    try { saved = localStorage.getItem("jq_theme"); } catch {}
     applyTheme(saved === "dark" ? "dark" : "light");
     $("themeToggleBtn").addEventListener("click", () => {
       const cur = document.documentElement.getAttribute("data-theme") || "light";
@@ -104,51 +150,242 @@
   // -------------------------------------------------------------------------
   // Auth Screen vs Authenticated Shell
   // -------------------------------------------------------------------------
-  function showAuthScreen() {
-    if (state.user) {
-      closeModal("browseModal");
-      closeModal("submitModal");
+  function setAlert(id, message = "") {
+    $(id).textContent = message;
+    $(id).classList.toggle("hidden", !message);
+  }
+
+  function setAuthMode(mode) {
+    const register = mode === "register" && registrationEnabled;
+    $("authModeTabs").querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.authMode === (register ? "register" : "login"));
+    });
+    $("loginForm").classList.toggle("hidden", register);
+    $("registerForm").classList.toggle("hidden", !register);
+    $("loginPassword").value = $("regPassword").value = "";
+  }
+
+  function setAuthBusy(busy) {
+    authBusy = busy;
+    $("loginSubmitBtn").disabled = $("registerSubmitBtn").disabled = busy;
+  }
+
+  function applyAuthSettings(settings) {
+    registrationEnabled = settings.registration_enabled === true;
+    $("authModeTabs").classList.toggle("hidden", !registrationEnabled);
+    if (!registrationEnabled && !$("registerForm").classList.contains("hidden")) setAuthMode("login");
+    const min = settings.min_password_length;
+    if (!Number.isInteger(min) || min < 1) return;
+    for (const [input, label] of [
+      ["regPassword", "设置密码"], ["profNewPass", "新密码"],
+      ["cuPassword", "初始密码"], ["resetPassword", "新密码"],
+    ]) {
+      $(input).minLength = min;
+      $(input + "Label").textContent = `${label}（至少 ${min} 位）`;
     }
-    state.user = null;
-    state.drawerView = null;
-    state.drawerJobId = null;
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
-    $("jobDrawer").classList.add("hidden");
+  }
+
+  function clearLoginForms() {
+    $("loginForm").reset();
+    $("registerForm").reset();
+    setAlert("loginError");
+    setAlert("registerError");
+  }
+
+  function showAuthScreen(message = "") {
+    JQApi.setSessionContext();
+    clearInterval(state.pollTimer);
+    state = newState();
     $("appShell").classList.add("hidden");
+    for (const modal of document.querySelectorAll(".modal-backdrop")) closeModal(modal.id);
+    closeJobDrawer();
+    $("demoMenu").classList.add("hidden");
+    $("toastStack").replaceChildren();
+    window.getSelection()?.removeAllRanges();
+    for (const id of [
+      "subJobName", "subOperatorDir", "subSolverVersion", "jobSearchInput",
+      "uploadFolderInput", "uploadZipInput",
+    ]) $(id).value = "";
+    $("subTargetHost").value = "";
+    $("subPreferHost").checked = false;
+    $("subSolverMode").value = "auto";
+    $("subCores").value = $("subCores").defaultValue;
+    $("subRam").value = $("subRam").defaultValue;
+    $("subQueue").value = "normal";
+    $("solverFilterSelect").value = "ALL";
+    for (const button of $("statusFilterGroup").querySelectorAll(".seg-btn")) {
+      button.classList.toggle("active", button.dataset.status === "ALL");
+    }
+    for (const id of [
+      "navJobsBadge", "navNodesBadge", "loadRefreshStatus", "nodesRefreshStatus", "masterLanUrl",
+      "kpiNodesOnline", "kpiNodesSub", "kpiNodesMeta", "kpiCpuUsage", "kpiCoreCapacity",
+      "kpiRamUsage", "kpiRamCapacity", "kpiJobsActive", "kpiJobsQueued", "kpiJobsSummary",
+      "kpiCleanupRate", "kpiCleanupCount", "psBootstrapCmd", "cliCheatsheet",
+    ]) $(id).textContent = "";
+    $("kpiCoresBar").style.width = $("kpiRamBar").style.width = "0%";
+    $("confirmSubmitBtn").disabled = false;
+    $("confirmSubmitBtn").textContent = "提交并调度分发";
+    selectSolver("hspice");
+    switchSubmitMode("upload");
+    switchView("dashboard");
+    renderIdentity();
+    renderJobs();
+    renderUsers();
+    renderCompactHosts();
+    renderWorkers();
+    syncTargetHostSelect();
+    clearToken();
+    clearLoginForms();
+    setAuthMode("login");
+    setAlert("authNotice", message);
     $("authScreen").classList.remove("hidden");
   }
 
-  async function enterApp(user) {
-    state.user = user;
-    $("authScreen").classList.add("hidden");
-    $("appShell").classList.remove("hidden");
-
-    const disp = user.display_name || user.username;
+  function renderIdentity() {
+    const user = state.user;
+    const disp = user?.display_name || user?.username || "";
     $("userDisplayName").textContent = disp;
-    $("userHandleText").textContent = `@${user.username}`;
-    $("userRolePill").textContent = user.role === "admin" ? "ADMIN" : "USER";
+    $("userHandleText").textContent = user ? `@${user.username}` : "";
+    $("userRolePill").textContent = user ? (user.role === "admin" ? "ADMIN" : "USER") : "";
     $("userAvatarInitials").textContent = disp.slice(0, 2).toUpperCase();
 
-    const isAdmin = user.role === "admin";
+    const isAdmin = user?.role === "admin";
     $("navUsersBtn").classList.toggle("hidden", !isAdmin);
-    if (!isAdmin && state.activeView === "users") {
-      switchView("dashboard");
-    }
+    const allowed = canSelectCustom();
+    $("customSolverBtn").classList.toggle("hidden", !allowed);
+    $("customSolverBtn").disabled = $("customSolverFilter").disabled = !allowed;
+    $("customSolverFilter").hidden = !allowed;
+    $("browseRootBtn").textContent = isAdmin ? "驱动器" : "工程根目录";
+  }
 
-    renderTokenBox();
-    await refreshAll();
+  function enterApp({ user, session_context }) {
+    JQApi.setSessionContext(session_context);
+    state.user = user;
+    clearLoginForms();
+    setAlert("authNotice");
+    clearToken();
+    renderIdentity();
+    $("authScreen").classList.add("hidden");
+    $("appShell").classList.remove("hidden");
+    refreshAll();
 
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(async () => {
-      if (!state.user) return;
-      await Promise.all([refreshOverviewAndWorkers(), refreshJobs(), refreshDrawer()]);
+    clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(() => {
+      refreshOverviewAndWorkers();
+      refreshJobs();
+      refreshDrawer();
     }, 2000);
   }
 
+  async function verifyIdentity(activity = false, reportError = true) {
+    const current = state;
+    if (!current.user) return false;
+    try {
+      const { user } = await JQApi.me({ activity });
+      if (state !== current) return false;
+      if (user.user_id !== current.user.user_id || user.role !== current.user.role
+          || user.allow_custom !== current.user.allow_custom) {
+        showAuthScreen("登录会话已变化，请重新登录");
+        return false;
+      }
+      return true;
+    } catch {
+      if (state === current && reportError) toast("无法核对当前登录账号，请重试", true);
+      return false;
+    }
+  }
+
+  function announceSessionChange() {
+    try {
+      if (sessionChannel) sessionChannel.postMessage(sessionSignal);
+      else localStorage.setItem(sessionSignal, `${Date.now()}-${Math.random()}`);
+    } catch {}
+  }
+
+  function bindSessionEvents() {
+    const lock = () => showAuthScreen("浏览器的登录会话已变化，请重新登录");
+    try { sessionChannel = new BroadcastChannel(sessionSignal); } catch {}
+    if (sessionChannel) {
+      sessionChannel.addEventListener("message", (e) => { if (e.data === sessionSignal) lock(); });
+    } else {
+      window.addEventListener("storage", (e) => { if (e.key === sessionSignal && e.newValue) lock(); });
+    }
+    window.addEventListener("focus", () => verifyIdentity(false, false));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        verifyIdentity(false, false);
+      } else {
+        clearToken();
+        closeModal("tokenModal");
+        for (const id of ["profCurPass", "profNewPass", "cuPassword", "resetPassword"]) $(id).value = "";
+      }
+    });
+    window.addEventListener("pagehide", (e) => {
+      if (e.persisted) {
+        historyVersion += 1;
+        setAuthBusy(false);
+        showAuthScreen("请重新登录以继续使用工作台");
+      }
+    });
+  }
+
+  async function authenticate(request, errorId) {
+    const history = historyVersion;
+    setAuthBusy(true);
+    setAlert(errorId);
+    setAlert("authNotice");
+    try {
+      const result = await request;
+      announceSessionChange();
+      if (history !== historyVersion) return;
+      if (!result.session_context) throw new Error("主控未返回登录会话，请更新主控后重试");
+      const current = state;
+      const confirmed = await JQApi.me({ context: result.session_context });
+      if (state !== current) return;
+      if (confirmed.user.user_id !== result.user?.user_id) throw new Error("登录会话已变化，请重新登录");
+      enterApp(confirmed);
+    } catch (err) {
+      if (history === historyVersion && err.name !== "AbortError") {
+        const visibleError = $("registerForm").classList.contains("hidden") ? "loginError" : errorId;
+        setAlert(visibleError, err.message);
+      }
+    } finally {
+      if (history === historyVersion) setAuthBusy(false);
+    }
+  }
+
+  async function signOut() {
+    if (!state.user || authBusy) return;
+    const request = JQApi.logout();
+    showAuthScreen();
+    const current = state;
+    const history = historyVersion;
+    setAuthBusy(true);
+    try {
+      await request;
+      announceSessionChange();
+    } catch (err) {
+      if (state === current && err.status !== 401) {
+        setAlert("authNotice", err.code === "SESSION_CHANGED"
+          ? err.message : "无法确认服务器已退出，请重新登录后重试");
+      }
+    } finally {
+      if (history === historyVersion) setAuthBusy(false);
+    }
+  }
+
+  async function navigate(view) {
+    const request = {};
+    state.navigation = request;
+    if (await verifyIdentity(true) && state.navigation === request) switchView(view);
+  }
+
   function switchView(viewName) {
+    if (viewName === "users" && state.user?.role !== "admin") return;
+    if (viewName !== "cli") {
+      clearToken();
+      closeModal("tokenModal");
+    }
     state.activeView = viewName;
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === viewName);
@@ -181,10 +418,12 @@
   }
 
   async function refreshOverviewAndWorkers() {
-    if (state.loadingOverview) return;
+    const current = state;
+    if (!current.user || state.loadingOverview) return;
     state.loadingOverview = true;
     try {
       const ovRes = await JQApi.getOverview();
+      if (state !== current) return;
       if (!Array.isArray(ovRes.workers)) {
         showRefreshError("主控尚未更新，请重启主控服务并刷新页面");
         return;
@@ -237,9 +476,9 @@
       $("loadRefreshStatus").textContent = `更新于 ${fmtTime(Date.now() / 1000)}`;
       $("nodesRefreshStatus").textContent = "暂停分发的节点仍显示负载，不计入集群汇总";
     } catch {
-      showRefreshError("连接中断，数据已暂停刷新");
+      if (state === current) showRefreshError("连接中断，数据已暂停刷新");
     } finally {
-      state.loadingOverview = false;
+      current.loadingOverview = false;
     }
   }
 
@@ -328,18 +567,10 @@
         const sample = w.cpu_usage_percent == null && w.ram_used_gb == null
           ? (isOffline ? "节点离线" : "暂无有效采样") : `采样于 ${fmtTime(sampledAt)}`;
         const version = workerVersion(w);
-        const upgrade = w.worker_id === "win-zzm" && ({ "v2.2": "v2.3", "v2.3": "v2.5", "v2.4": "v2.5" })[version];
-        const updateTitle = { "v2.3": "修复 bkill", "v2.4": "实时查看 HFSS 收敛与扫频", "v2.5": "启用资源复检与 AEDT 参数核对" };
-        const outdatedNotice = upgrade
-          ? `<div class="host-warn">
-              <strong>zzm 专用升级包 · ${updateTitle[upgrade]}</strong>
-              <div>暂停分发并等作业结束，在 zzm 解压后运行 Upgrade.cmd。保留原配置，确认 ${upgrade} 后恢复调度。</div>
-              <a class="btn btn-xs btn-primary" href="/static/updates/JobQueue-zzm-${upgrade}.zip" download>下载 ${upgrade} 升级包</a>
-            </div>`
-          : needsWorkerUpdate(w)
-          ? '<div class="host-warn">此节点未上报 CPU 负载。待作业结束后，请下载下方新版 Worker 套件并重启节点进程。</div>'
+        const outdatedNotice = needsWorkerUpdate(w)
+          ? '<div class="host-warn">此节点未上报 CPU 负载。节点空闲后，使用下方新版 Worker 套件，设置管理员分配的密钥并重启进程。</div>'
           : !isOffline && needsCancelUpdate(w)
-          ? '<div class="host-warn">求解器没有输出时，旧版 Worker 可能无法响应 bkill。请在空闲时升级至 v2.3 或更高版本。</div>'
+          ? '<div class="host-warn">求解器没有输出时，旧版 Worker 可能无法响应 bkill。节点空闲后，请使用下方新版 Worker 套件。</div>'
           : "";
 
         const adminBtns = isAdmin
@@ -405,7 +636,10 @@
   }
 
   async function refreshJobs() {
-    const params = { solver: state.solverFilter };
+    const current = state;
+    if (!current.user) return;
+    const { solverFilter, statusFilter } = current;
+    const params = { solver: solverFilter, summary: 1 };
     if (state.statusFilter === "MINE" && state.user) {
       params.submit_user = state.user.username;
     } else if (state.statusFilter !== "ALL") {
@@ -413,6 +647,7 @@
     }
     try {
       const res = await JQApi.getJobs(params);
+      if (state !== current || current.statusFilter !== statusFilter || current.solverFilter !== solverFilter) return;
       state.jobs = res.jobs || [];
       renderJobs();
     } catch {
@@ -420,9 +655,17 @@
     }
   }
 
+  function returnedFileCount(job) {
+    return job.returned_file_count ?? job.returned_files?.length ?? 0;
+  }
+
+  function hasResultZip(job) {
+    return Boolean((job.has_result_zip ?? job.result_zip_path) && returnedFileCount(job));
+  }
+
   function formatReturnCell(job) {
     const rs = job.return_status || "PENDING";
-    const fileCnt = (job.returned_files || []).length;
+    const fileCnt = returnedFileCount(job);
     if (rs === "WRITTEN_BACK") return `<div>已写回操作机 (${fileCnt} 文件)</div>`;
     if (rs === "PULLED_BY_CLI") return `<div>CLI 已拉回 (${fileCnt} 文件)</div>`;
     if (rs === "READY_FOR_DOWNLOAD") return `<div>结果就绪待下载 (${fileCnt} 文件)</div>`;
@@ -452,24 +695,29 @@
   }
 
   async function requestCancel(jid) {
-    if (!jid || state.cancelRequests.has(jid)) return;
+    const current = state;
+    if (!current.user || !jid || current.cancelRequests.has(jid)) return;
     state.cancelRequests.add(jid);
     renderJobs();
     if (state.drawerJobId === jid) $("drawerKillBtn").disabled = true;
     try {
       const { job } = await JQApi.cancelJob(jid);
+      if (state !== current) return;
       const index = state.jobs.findIndex((j) => j.job_id === jid);
       if (index !== -1) state.jobs[index] = job;
       if (state.drawerJobId === jid) renderDrawerStatus(job);
       toast(`任务 #${jid} · ${jobStatus(job).label}`);
     } catch (err) {
+      if (state !== current) return;
       if (state.drawerJobId === jid) $("drawerKillBtn").disabled = false;
       toast(err.message, true);
     } finally {
-      state.cancelRequests.delete(jid);
-      renderJobs();
-      refreshJobs();
-      refreshDrawer();
+      current.cancelRequests.delete(jid);
+      if (state === current) {
+        renderJobs();
+        refreshJobs();
+        refreshDrawer();
+      }
     }
   }
 
@@ -484,7 +732,7 @@
       : state.jobs;
 
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">当前筛选条件下暂无仿真任务</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">当前筛选条件下暂无仿真任务</td></tr>`;
       return;
     }
 
@@ -496,8 +744,9 @@
           : isTerminal
           ? `<span class="clean-tag" style="color:var(--amber);background:var(--amber-soft);border-color:var(--amber-border)">清理核查中</span>`
           : "";
-        const hasZip = Boolean(j.result_zip_path && (j.returned_files || []).length > 0 && canControl);
+        const hasZip = canControl && hasResultZip(j);
         const reason = warning || (j.status === "QUEUED" && j.queue_reason);
+        const elapsed = runningTime(j);
 
         return `
         <tr data-job-id="${j.job_id}">
@@ -507,7 +756,7 @@
               <span class="solver-badge solver-${esc(j.solver)}">${esc(j.solver.toUpperCase())}</span>
               <span class="job-title">${esc(j.job_name)}</span>
             </div>
-            <div class="job-sub">${esc(j.entry_file)} · ${fmtTime(j.created_at)}</div>
+            <div class="job-sub" title="${esc(j.entry_file)}">${esc(j.entry_file)}</div>
           </td>
           <td>
             <div>${esc(j.submit_user)} <span class="muted-sm">@${esc(j.operator_host || "web")}</span></div>
@@ -517,11 +766,13 @@
             <div>${j.req_cores}C / ${j.req_ram_gb}G</div>
             <div class="muted-sm">${esc(j.queue)} · ${esc(placementLabel(j))}</div>
           </td>
-          <td class="mono">${esc(j.assigned_worker_host || "-")}</td>
+          <td class="mono job-host">${esc(j.assigned_worker_host || "-")}</td>
           <td>
             <span class="pill-badge st-${esc(badge)}">${esc(label)}</span>
-            ${reason ? `<div class="queue-reason">${esc(reason)}</div>` : ""}
+            ${reason ? `<div class="queue-reason">${esc(reason)}</div>` : elapsed ? `<div class="job-sub">${elapsed}</div>` : ""}
           </td>
+          <td>${formatJobTime(j.created_at)}</td>
+          <td>${formatJobTime(j.finished_at)}</td>
           <td>
             ${formatReturnCell(j)}
             ${cleanTag}
@@ -529,7 +780,7 @@
           <td class="text-right" data-job-actions>
             <div style="display:inline-flex;gap:5px;">
               <button type="button" class="btn btn-xs btn-secondary" data-action="inspect" data-jid="${j.job_id}">详情</button>
-              ${hasZip ? `<a class="btn btn-xs btn-secondary" href="/api/jobs/${j.job_id}/result.zip">ZIP</a>` : ""}
+              ${hasZip ? `<button type="button" class="btn btn-xs btn-secondary" data-action="download" data-jid="${j.job_id}">ZIP</button>` : ""}
               ${canCancel ? `<button type="button" class="btn btn-xs btn-danger" data-action="kill" data-jid="${j.job_id}" ${pending ? "disabled" : ""}>bkill</button>` : ""}
             </div>
           </td>
@@ -542,15 +793,85 @@
   // CLI Token & Admin Users Views
   // -------------------------------------------------------------------------
   function renderTokenBox() {
-    const tok = state.user?.api_token || "";
-    if (!tok) return;
-    $("apiTokenValue").textContent = state.tokenRevealed ? tok : `${tok.slice(0, 6)}••••••••••••••••••••`;
-    $("toggleTokenBtn").textContent = state.tokenRevealed ? "隐藏" : "显示";
+    $("apiTokenValue").textContent = state.revealedToken || "jq_••••••••••••••••••••";
+    $("toggleTokenBtn").textContent = state.revealedToken ? "隐藏" : "显示";
+  }
+
+  function clearToken() {
+    state.revealedToken = "";
+    renderTokenBox();
+  }
+
+  async function openTokenPrompt(action) {
+    const current = state;
+    if (!(await verifyIdentity(true)) || state !== current || current.activeView !== "cli") return;
+    current.tokenPrompt = { action };
+    $("confirmTokenBtn").disabled = false;
+    const labels = { show: "确认并显示", copy: "确认并复制", rotate: "确认并轮换" };
+    $("confirmTokenBtn").textContent = labels[action];
+    $("tokenModalTitle").textContent = action === "rotate" ? "轮换 API Token" : "确认当前密码";
+    $("tokenForm").reset();
+    setAlert("tokenError");
+    openModal("tokenModal");
+    $("tokenPassword").focus();
+  }
+
+  async function revealToken(event) {
+    event.preventDefault();
+    const current = state;
+    const prompt = state.tokenPrompt;
+    if (!prompt || $("confirmTokenBtn").disabled) return;
+    const password = $("tokenPassword").value;
+    $("tokenPassword").value = "";
+    $("confirmTokenBtn").disabled = true;
+    setAlert("tokenError");
+    try {
+      const { api_token } = await (prompt.action === "rotate" ? JQApi.rotateToken(password) : JQApi.revealToken(password));
+      if (state !== current || current.tokenPrompt !== prompt) return;
+      if (!api_token) throw new Error("主控未返回 API Token");
+      closeModal("tokenModal");
+      if (prompt.action === "rotate") {
+        clearToken();
+        toast("API Token 已轮换，请在 CLI 重新登录");
+      } else if (prompt.action === "copy") {
+        await copyText(api_token, "已复制 API Token");
+      } else {
+        current.revealedToken = api_token;
+        renderTokenBox();
+      }
+    } catch (err) {
+      if (state === current && state.tokenPrompt === prompt) setAlert("tokenError", err.message);
+    } finally {
+      if (state === current && state.tokenPrompt === prompt) $("confirmTokenBtn").disabled = false;
+    }
+  }
+
+  function downloadFile(url, filename) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.referrerPolicy = "no-referrer";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  async function downloadResult(jobId) {
+    const current = state;
+    if (!jobId || !(await verifyIdentity(true)) || state !== current) return;
+    downloadFile(JQApi.resultUrl(jobId), `job-${jobId}-result.zip`);
+  }
+
+  async function downloadKit(name) {
+    const current = state;
+    if (await verifyIdentity(true) && state === current) {
+      downloadFile(`/api/bootstrap/${name}`, name);
+    }
   }
 
   function updateCliCheatsheet(masterUrl) {
     const uname = state.user?.username || "engineer";
-    $("cliCheatsheet").textContent = `# 1. 若未下载预配置套件，先在操作机登录一次保存令牌:
+    $("cliCheatsheet").textContent = `# 1. 在当前操作系统账号下登录主控，保存个人令牌
 python bsub.py login -u ${uname} --server ${masterUrl}
 
 # 2. 提交 Ansys AEDT 工程到指定高配节点并等待结果写回原目录:
@@ -566,12 +887,15 @@ bkill 1005`;
   }
 
   async function refreshUsers() {
+    const current = state;
+    if (current.user?.role !== "admin") return;
     try {
       const res = await JQApi.listUsers();
+      if (state !== current) return;
       state.users = res.users || [];
       renderUsers();
     } catch (err) {
-      toast(err.message, true);
+      if (state === current) toast(err.message, true);
     }
   }
 
@@ -663,12 +987,57 @@ bkill 1005`;
     $("cliPreviewText").textContent = cmd;
   }
 
+  function canSelectCustom() {
+    return state.user?.role === "admin" && state.user.allow_custom === true;
+  }
+
+  function selectSolver(solver) {
+    if (solver === "custom" && !canSelectCustom()) return;
+    for (const button of $("solverSelector").querySelectorAll(".solver-opt")) {
+      button.classList.toggle("active", button.dataset.solver === solver);
+    }
+    if (state.selectedSolver !== solver && $("subSolverMode").value === "mock") $("subSolverMode").value = "auto";
+    state.selectedSolver = solver;
+    const defaults = SOLVER_DEFAULTS[solver];
+    $("subEntryFilePath").value = defaults.entry;
+    $("subExtraArgs").value = defaults.args;
+    renderUploadEntry();
+    updateCliPreview();
+  }
+
   function openModal(id) {
     $(id).classList.remove("hidden");
   }
   function closeModal(id) {
     $(id).classList.add("hidden");
-    if (id === "submitModal") setUpload(null);
+    if (id === "submitModal") {
+      setUpload(null);
+      $("uploadFolderInput").value = $("uploadZipInput").value = "";
+      setAlert("submitErrorBanner");
+      setAlert("uploadProblem");
+    } else if (id === "browseModal") {
+      state.browseRequest = null;
+      state.browseCurrentPath = state.browseParentPath = "";
+      $("browsePathInput").value = "";
+      $("browseList").replaceChildren();
+    } else if (id === "profileModal") {
+      for (const field of ["profDisplayName", "profOpHost", "profCurPass", "profNewPass"]) $(field).value = "";
+      setAlert("profError");
+    } else if (id === "createUserModal") {
+      $("cuUsername").value = $("cuDisplayName").value = $("cuPassword").value = "";
+      $("cuRole").value = "user";
+      setAlert("cuError");
+    } else if (id === "tokenModal") {
+      state.tokenPrompt = null;
+      $("tokenForm").reset();
+      $("tokenModalTitle").textContent = "确认当前密码";
+      setAlert("tokenError");
+    } else if (id === "resetPasswordModal") {
+      state.passwordReset = null;
+      $("resetPasswordForm").reset();
+      $("resetPasswordTitle").textContent = "重置密码";
+      setAlert("resetPasswordError");
+    }
   }
 
   function uploadEntry() {
@@ -718,7 +1087,7 @@ bkill 1005`;
   function chooseUpload(input) {
     // Keep the previous selection on cancel. A fresh input also permits
     // picking the same folder again after editing its contents on disk.
-    const files = Array.from(input.files);
+    const files = state.user && !$("submitModal").classList.contains("hidden") ? Array.from(input.files) : [];
     input.value = "";
     if (!files.length) return;
     try {
@@ -749,6 +1118,8 @@ bkill 1005`;
   }
 
   async function handleSubmitJob() {
+    const current = state;
+    if (!current.user || $("confirmSubmitBtn").disabled) return;
     const errEl = $("submitErrorBanner");
     errEl.classList.add("hidden");
     if (state.submitMode === "upload" && (!state.upload || !uploadEntry())) {
@@ -764,6 +1135,7 @@ bkill 1005`;
     }
 
     try {
+      if (state.selectedSolver === "custom" && !canSelectCustom()) throw new Error("当前账号无权提交自定义作业。");
       const cores = $("subCores").valueAsNumber;
       const ram = $("subRam").valueAsNumber;
       if (!Number.isInteger(cores) || !$("subCores").checkValidity()) throw new Error("请填写有效的 CPU 核数。");
@@ -799,22 +1171,29 @@ bkill 1005`;
         res = await JQApi.submitUpload(fd);
       }
 
+      if (state !== current) return;
       closeModal("submitModal");
       toast(`任务 #${res.job.job_id} 已提交至队列 <${res.job.queue}>`);
       await refreshAll();
-      openJobDrawer(res.job.job_id);
+      if (state === current) openJobDrawer(res.job.job_id);
     } catch (err) {
-      errEl.textContent = err.message;
-      errEl.classList.remove("hidden");
+      if (state === current) setAlert("submitErrorBanner", err.message);
     } finally {
-      $("confirmSubmitBtn").disabled = false;
-      $("confirmSubmitBtn").textContent = "提交并调度分发";
+      if (state === current) {
+        $("confirmSubmitBtn").disabled = false;
+        $("confirmSubmitBtn").textContent = "提交并调度分发";
+      }
     }
   }
 
   async function loadBrowsePath(path = "") {
+    const current = state;
+    if (!current.user) return;
+    const request = {};
+    current.browseRequest = request;
     try {
       const data = await JQApi.browseFs(path);
+      if (state !== current || current.browseRequest !== request) return;
       state.browseCurrentPath = data.current_path;
       state.browseParentPath = data.parent_path;
       $("browsePathInput").value = data.current_path;
@@ -832,7 +1211,7 @@ bkill 1005`;
       }
       list.innerHTML = rows.length ? rows.join("") : `<div class="empty-mini">空目录</div>`;
     } catch (err) {
-      toast(err.message, true);
+      if (state === current && current.browseRequest === request) toast(err.message, true);
     }
   }
 
@@ -861,6 +1240,22 @@ bkill 1005`;
       </svg><div class="solve-caption"><span>${label} ${first}</span><span>${lo}${unit} – ${hi}${unit}${log ? " · 对数轴" : ""}</span><span>${last === first ? "" : label + " " + last}</span></div>`;
   }
 
+  function activityPlot(samples, key, color) {
+    const values = samples.map(s => s[key]).filter(Number.isFinite);
+    if (values.length < 2) return '<div class="solve-empty">等待更多采样</div>';
+    const max = Math.max(...values, 0.01);
+    let path = "", move = true;
+    samples.forEach((sample, i) => {
+      if (!Number.isFinite(sample[key])) { move = true; return; }
+      path += `${move ? "M" : "L"}${4 + i * 442 / (samples.length - 1)} ${58 - 52 * sample[key] / max} `;
+      move = false;
+    });
+    return `<svg viewBox="0 0 450 64" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M4 6 H446 M4 32 H446 M4 58 H446" stroke="var(--border)" fill="none" />
+      <path d="${path}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+      <div class="solve-caption"><span>${fmtTime(samples[0].ts)}</span><span>${fmtTime(samples.at(-1).ts)}</span></div>`;
+  }
+
   function renderSolve(view) {
     const job = view.job;
     const show = job?.solver === "ansys";
@@ -875,9 +1270,26 @@ bkill 1005`;
       scope.replaceChildren(new Option("跟随最新记录", ""), ...s.keys.map((k) => new Option(k, k)));
       scope.value = view.scope;
     }
-    const label = job.status === "QUEUED" ? "等待分发" : s.title;
-    $("solveStage").textContent = (ended ? "最后阶段 · " : "") + label;
-    const source = mock ? "模拟数据" : s.archived ? "回传记录" : s.detailed ? "求解记录" : "批处理日志";
+    const waiting = job.status === "RUNNING" && !mock && s.stage < 2;
+    const version = workerVersion(state.workers.find(w => w.worker_id === job.assigned_worker_id));
+    const upgradeHint = !ended && !mock && !s.detailed && /^v2\.[1-6]$/.test(version)
+      ? `当前 Worker ${version}。HFSS 3D 实时进度需在节点空闲时升级到 v2.7。` : "";
+    const label = job.status === "QUEUED" ? "等待分发" : waiting && s.stage <= 0 ? "运行中" : s.title;
+    $("solveStage").textContent = (ended ? "最后阶段 · " : "") + [label, runningTime(job)].filter(Boolean).join(" · ");
+    const { measured, samples } = view.resources.snapshot(job);
+    if (waiting && measured && samples?.length) {
+      $("solveSource").textContent = "作业心跳 " + fmtTime(job.contact_at);
+      $("solveMetrics").innerHTML = [
+        ["cpu", "进程树 CPU", "核", "var(--brand)"],
+        ["memory", "进程树内存", "GB", "var(--violet)"],
+      ].map(([key, name, unit, color]) => `<div class="solve-cell">
+        <div class="solve-heading">${name} · 最近采样</div>
+        <div class="solve-values"><b>${measured[key]?.toFixed(2) ?? "—"} ${unit}</b></div>
+        <div class="solve-plot">${activityPlot(samples, key, color)}</div></div>`).join("");
+      $("solveNote").textContent = "尚未收到 HFSS 网格、迭代或扫频记录。图中为进程负载，收到求解记录后会自动切换。" + upgradeHint;
+      return;
+    }
+    const source = mock ? "模拟数据" : s.archived ? "回传记录" : s.detailed || s.frequencySample ? "求解记录" : "批处理日志";
     $("solveSource").textContent = source + (s.lastTime && !s.archived ? " · 最近进度 " + fmtTime(s.lastTime) : "");
     const newest = s.passes.at(-1);
     const delta = s.passes.findLast((v) => v.delta != null);
@@ -888,7 +1300,10 @@ bkill 1005`;
     const mesh = newest?.tets ? newest.tets.toLocaleString("en-US") + " 个四面体" : "网格数未上报";
     const dotLabel = basis ? "第 " + basis.n + " 个基点"
       : s.discrete?.current ? "第 " + s.discrete.current + " / " + s.discrete.total + " 点"
-      : s.discrete ? "完成 " + s.discrete.done + " / " + s.discrete.total + " 点" : "—";
+      : s.discrete ? "完成 " + s.discrete.done + " / " + s.discrete.total + " 点"
+      : s.frequencyCount ? "已记录 " + s.frequencyCount + " 个频点"
+      : s.frequencySample ? "本组已记录 " + s.frequencySample.count + " 个频点" : "—";
+    const frequency = basis?.frequency || s.lastFrequency || s.frequencySample?.frequency;
     const deltaCaption = delta && delta.n !== s.pass ? "Pass " + delta.n + " 的 ΔS" : "最大 ΔS";
     const errorCaption = error && error.n !== basis.n ? "基点 " + error.n + " 的 S 矩阵误差" : "S 矩阵误差";
     const noPass = s.stage < 3 && !ended ? "等待自适应求解" : "暂未记录 ΔS";
@@ -899,7 +1314,7 @@ bkill 1005`;
           <span class="${s.converged ? "solve-ok" : ""}">${converged}</span></div>
         <div class="solve-values">
           <div><b>${passText}</b><small>${mesh}</small></div>
-          <div><b>${delta?.delta ?? "—"}</b><small>${deltaCaption}${s.target != null ? " · 目标 " + s.target : ""}</small></div>
+          <div><b>${delta ? Number(delta.delta.toPrecision(6)) : "—"}</b><small>${deltaCaption}${s.target != null ? " · 目标 " + s.target : ""}</small></div>
         </div>
         <div class="solve-plot">${trend(s.passes, "delta", "var(--brand)", "Pass", "", s.target, noPass)}</div>
       </div>
@@ -907,17 +1322,15 @@ bkill 1005`;
         <div class="solve-heading"><span>${s.kind}扫频${s.sweep ? " · " + esc(s.sweep) : ""}</span>
           <span>${s.output ? "输出 " + s.output + " 点" : ""}</span></div>
         <div class="solve-values">
-          <div><b>${dotLabel}</b><small>${basis?.frequency ? "最近频率 " + esc(basis.frequency) : "频率未上报"}</small></div>
+          <div><b>${dotLabel}</b><small>${frequency ? "最近频率 " + esc(frequency) : "频率未上报"}</small></div>
           <div><b>${error ? error.error + "%" : "—"}</b><small>${errorCaption}</small></div>
         </div>
         <div class="solve-plot">${trend(s.points, "error", "var(--violet)", "基点", "%", null, noSweep)}</div>
       </div>`;
-    const worker = state.workers.find((w) => w.worker_id === job.assigned_worker_id);
     const notes = [];
     if (view.archiveNote) notes.push(view.archiveNote);
-    if (!ended && !mock && !s.detailed && job.assigned_worker_id && /^v2\.[123]$/.test(workerVersion(worker))) {
-      notes.push("此节点仅上报批日志。Worker v2.4 可跟踪每轮收敛与扫频误差。");
-    }
+    if (upgradeHint) notes.push(upgradeHint);
+    if (s.frequencySample) notes.push("频点记录来自 " + s.frequencySample.key + "，按求解编号分组计数。");
     if (s.kind === "插值") notes.push("基点是实际求解的采样点，输出点数包含插值结果。");
     if (!ended && !mock && job.status === "RUNNING" && s.stage < 2) notes.push("尚未收到初始网格记录。");
     if (s.keys.length > 1) notes.push("当前记录 " + s.key);
@@ -989,6 +1402,7 @@ bkill 1005`;
   }
 
   async function resolveExecution(action) {
+    const current = state;
     const view = state.drawerView;
     const job = view?.job;
     if (state.user?.role !== "admin" || job?.status !== "RECONCILING" || !Number.isFinite(job.reconcile_at) || view.resolving) return;
@@ -999,16 +1413,16 @@ bkill 1005`;
     $("resolveRetryBtn").disabled = $("resolveEndBtn").disabled = true;
     try {
       await JQApi.resolveJob(job.job_id, action, job.reconcile_at);
-      toast(`任务 #${job.job_id} 核实结果已提交`);
+      if (state === current) toast(`任务 #${job.job_id} 核实结果已提交`);
     } catch (err) {
-      toast(err.message, true);
+      if (state === current) toast(err.message, true);
     } finally {
       view.resolving = false;
       if (state.drawerView === view) {
         $("resolveRetryBtn").disabled = $("resolveEndBtn").disabled = false;
         refreshDrawer();
       }
-      refreshAll();
+      if (state === current) refreshAll();
     }
   }
 
@@ -1052,17 +1466,17 @@ bkill 1005`;
     // Older Workers only uploaded profile / convergence files after the solve.
     // Reuse the owner-checked text endpoint; never download a full archive here.
     const job = view.job;
-    const sources = HfssProgress.archiveSources(job.returned_files || []);
+    const sources = HfssProgress.archiveSources(job.returned_files || [], job.entry_file);
     if (!sources.length) return;
     let partial = sources.length > 16;
     for (const f of sources.slice(0, 16)) {
       if (state.drawerView !== view) return;
-      if (f.size > 262144) { partial = true; continue; }
+      if (f.size > HfssProgress.previewLimit) { partial = true; continue; }
       try {
         const data = await JQApi.previewResultFile(job.job_id, f.path);
         if (state.drawerView !== view) return;
         if (data.truncated || data.is_binary) { partial = true; continue; }
-        appendLogs(view, data.content.split(/\r?\n/).map((line) => ({ line, stream: f.stream })), true);
+        appendLogs(view, Array.from(HfssProgress.archiveLines(f, data.content), line => ({ line, stream: f.stream })), true);
       } catch { partial = true; }
     }
     if (state.drawerView !== view) return;
@@ -1071,7 +1485,25 @@ bkill 1005`;
     renderLogs(view);
   }
 
+  function closeJobDrawer() {
+    $("jobDrawer").classList.add("hidden");
+    state.drawerJobId = null;
+    state.drawerView = null;
+    state.drawerPreviewFile = "";
+    for (const id of [
+      "drawerJobIdTag", "drawerJobTitle", "drawerStatusBadge", "drawerJobSub", "drawerOperatorDir",
+      "drawerReturnStatus", "drawerCleanupStatus", "drawerCleanupDetail", "drawerTerminal", "drawerFilesList",
+      "previewFileName", "previewFileContent", "solveStage", "solveScope", "solveSource", "solveMetrics", "solveNote",
+      "dispatchReason", "resourceSummary", "resourceGrid", "resourceNote", "drawerFileCount", "issueCount",
+    ]) $(id).replaceChildren();
+    $("drawerFiles").open = $("resourcePanel").open = false;
+    $("drawerStatusBadge").className = "pill-badge";
+    for (const step of $("drawerStepper").querySelectorAll(".step-pill")) step.classList.remove("done", "active");
+  }
+
   async function openJobDrawer(jobId) {
+    if (!state.user || !jobId) return;
+    closeJobDrawer();
     state.drawerJobId = jobId;
     $("drawerKillBtn").classList.add("hidden");
     state.drawerView = { progress: HfssProgress.create(), resources: JobResources.create(), lastId: 0, logs: [], filter: "all", scope: "" };
@@ -1147,9 +1579,8 @@ bkill 1005`;
       renderDispatchState(job);
       $("drawerJobSub").textContent = `${job.submit_user}@${job.operator_host || "web"} · ${job.solver.toUpperCase()} (${job.solver_mode}) · ${job.req_cores}C/${job.req_ram_gb}G · 执行机: ${job.assigned_worker_host || "待分配"}`;
 
-      const hasZip = Boolean(job.result_zip_path && (job.returned_files || []).length > 0 && canControl);
+      const hasZip = canControl && hasResultZip(job);
       $("drawerDownloadZipBtn").classList.toggle("hidden", !hasZip);
-      if (hasZip) $("drawerDownloadZipBtn").href = `/api/jobs/${job.job_id}/result.zip`;
 
       const steps = $("drawerStepper").querySelectorAll(".step-pill");
       const st = job.status;
@@ -1235,99 +1666,73 @@ bkill 1005`;
   // Event Wiring
   // -------------------------------------------------------------------------
   function bindEvents() {
-    JQApi.setUnauthorizedHandler(() => {
-      if (state.user) {
-        toast("会话已过期，请重新登录", true);
-        showAuthScreen();
-      }
+    JQApi.setSessionLostHandler((err) => {
+      showAuthScreen(err.status === 401 ? "登录会话已失效，请重新登录" : err.message);
     });
 
     // Auth Tabs
     $("authModeTabs").querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $("authModeTabs").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        const mode = btn.dataset.authMode;
-        $("loginForm").classList.toggle("hidden", mode !== "login");
-        $("registerForm").classList.toggle("hidden", mode !== "register");
-      });
+      btn.addEventListener("click", () => { if (!authBusy) setAuthMode(btn.dataset.authMode); });
     });
 
-    $("fillAdminBtn").addEventListener("click", () => {
-      $("loginUsername").value = "admin";
-      $("loginPassword").value = "admin123";
-    });
-
-    $("loginForm").addEventListener("submit", async (e) => {
+    $("loginForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      $("loginError").classList.add("hidden");
-      try {
-        $("loginSubmitBtn").disabled = true;
-        const res = await JQApi.login($("loginUsername").value.trim(), $("loginPassword").value);
-        await enterApp(res.user);
-      } catch (err) {
-        $("loginError").textContent = err.message;
-        $("loginError").classList.remove("hidden");
-      } finally {
-        $("loginSubmitBtn").disabled = false;
-      }
+      if (authBusy || state.user) return;
+      const password = $("loginPassword").value;
+      $("loginPassword").value = "";
+      authenticate(JQApi.login($("loginUsername").value.trim(), password), "loginError");
     });
 
-    $("registerForm").addEventListener("submit", async (e) => {
+    $("registerForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      $("registerError").classList.add("hidden");
-      try {
-        $("registerSubmitBtn").disabled = true;
-        const res = await JQApi.register({
-          username: $("regUsername").value.trim(),
-          display_name: $("regDisplayName").value.trim(),
-          default_operator_host: $("regOpHost").value.trim(),
-          password: $("regPassword").value,
-        });
-        toast(`欢迎加入 JobQueue，${res.user.display_name}`);
-        await enterApp(res.user);
-      } catch (err) {
-        $("registerError").textContent = err.message;
-        $("registerError").classList.remove("hidden");
-      } finally {
-        $("registerSubmitBtn").disabled = false;
-      }
+      if (authBusy || state.user || !registrationEnabled) return;
+      const registration = {
+        username: $("regUsername").value.trim(),
+        display_name: $("regDisplayName").value.trim(),
+        default_operator_host: $("regOpHost").value.trim(),
+        password: $("regPassword").value,
+      };
+      $("regPassword").value = "";
+      authenticate(JQApi.register(registration), "registerError");
     });
 
-    $("logoutBtn").addEventListener("click", async () => {
-      await JQApi.logout();
-      showAuthScreen();
-    });
+    $("logoutBtn").addEventListener("click", signOut);
 
     // Sidebar Navigation
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => switchView(btn.dataset.view));
+      btn.addEventListener("click", () => navigate(btn.dataset.view));
     });
-    $("jumpToNodesBtn").addEventListener("click", () => switchView("nodes"));
+    $("jumpToNodesBtn").addEventListener("click", () => navigate("nodes"));
+    $("dlWorkerKitBtn").addEventListener("click", () => downloadKit("worker_kit.zip"));
+    $("dlCliKitBtn").addEventListener("click", () => downloadKit("cli_kit.zip"));
 
     // Copy helpers
     $("copyLanBtn").addEventListener("click", () => copyText(state.overviewUrl, "已复制主控 LAN 地址"));
     $("copyPsCmdBtn").addEventListener("click", () => copyText($("psBootstrapCmd").textContent, "已复制 PowerShell 指令"));
     $("copyFwCmdBtn").addEventListener("click", () => copyText($("fwCmd").textContent, "已复制防火墙放行指令"));
-    $("copyCliPreviewBtn").addEventListener("click", () => copyText($("cliPreviewText").textContent, "已复制 bsub 命令"));
-    $("copyLogsBtn").addEventListener("click", () => copyText($("drawerTerminal").textContent, "已复制终端日志"));
+    $("copyCliPreviewBtn").addEventListener("click", async () => {
+      const current = state;
+      if (await verifyIdentity(true) && state === current && !$("submitModal").classList.contains("hidden")) {
+        copyText($("cliPreviewText").textContent, "已复制 bsub 命令");
+      }
+    });
+    $("copyLogsBtn").addEventListener("click", async () => {
+      const view = state.drawerView;
+      if (view && await verifyIdentity(true) && state.drawerView === view) {
+        copyText($("drawerTerminal").textContent, "已复制终端日志");
+      }
+    });
 
     // Token actions
     $("toggleTokenBtn").addEventListener("click", () => {
-      state.tokenRevealed = !state.tokenRevealed;
-      renderTokenBox();
+      if (state.revealedToken) clearToken();
+      else openTokenPrompt("show");
     });
-    $("copyTokenBtn").addEventListener("click", () => copyText(state.user?.api_token || "", "已复制 API Token"));
-    $("rotateTokenBtn").addEventListener("click", async () => {
-      try {
-        const res = await JQApi.rotateToken();
-        state.user = res.user;
-        state.tokenRevealed = true;
-        renderTokenBox();
-        toast("API Token 已重置，旧令牌立即失效");
-      } catch (err) {
-        toast(err.message, true);
-      }
+    $("copyTokenBtn").addEventListener("click", () => openTokenPrompt("copy"));
+    $("tokenForm").addEventListener("submit", revealToken);
+    $("rotateTokenBtn").addEventListener("click", () => {
+      clearToken();
+      openTokenPrompt("rotate");
     });
 
     // Quick Demo Dropdown
@@ -1338,6 +1743,8 @@ bkill 1005`;
     document.addEventListener("click", () => $("demoMenu").classList.add("hidden"));
     $("demoMenu").querySelectorAll(".dropdown-item").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const current = state;
+        if (!current.user) return;
         const solver = btn.dataset.solver;
         try {
           const res = await JQApi.createAndSubmitDemo({
@@ -1348,17 +1755,20 @@ bkill 1005`;
             req_ram_gb: 2,
             solver_mode: "mock",
           });
+          if (state !== current) return;
           toast(`已生成 ${solver.toUpperCase()} 测试任务 #${res.job.job_id}`);
           await refreshAll();
-          openJobDrawer(res.job.job_id);
+          if (state === current) openJobDrawer(res.job.job_id);
         } catch (err) {
-          toast(err.message, true);
+          if (state === current) toast(err.message, true);
         }
       });
     });
 
     // Modals open/close
-    $("openSubmitBtn").addEventListener("click", () => {
+    $("openSubmitBtn").addEventListener("click", async () => {
+      const current = state;
+      if (!(await verifyIdentity(true)) || state !== current) return;
       if (!$("subOperatorDir").value && state.demoRoot) $("subOperatorDir").value = state.demoRoot;
       switchSubmitMode("upload");
       openModal("submitModal");
@@ -1368,103 +1778,145 @@ bkill 1005`;
     });
 
     // Profile Modal
-    $("openProfileBtn").addEventListener("click", () => {
+    $("openProfileBtn").addEventListener("click", async () => {
+      const current = state;
+      if (!(await verifyIdentity(true)) || state !== current) return;
+      closeModal("profileModal");
       $("profDisplayName").value = state.user?.display_name || "";
       $("profOpHost").value = state.user?.default_operator_host || "";
-      $("profCurPass").value = "";
-      $("profNewPass").value = "";
-      $("profError").classList.add("hidden");
       openModal("profileModal");
     });
     $("saveProfileBtn").addEventListener("click", async () => {
+      const current = state;
+      if (!current.user) return;
       try {
         const res = await JQApi.updateProfile({
           display_name: $("profDisplayName").value.trim(),
           default_operator_host: $("profOpHost").value.trim(),
         });
+        if (state !== current) return;
         state.user = res.user;
-        $("userDisplayName").textContent = res.user.display_name;
+        renderIdentity();
         toast("个人资料已更新");
       } catch (err) {
-        toast(err.message, true);
+        if (state === current) toast(err.message, true);
       }
     });
     $("changePassBtn").addEventListener("click", async () => {
-      $("profError").classList.add("hidden");
+      const current = state;
+      const history = historyVersion;
+      if (!current.user || authBusy || !$("profCurPass").reportValidity() || !$("profNewPass").reportValidity()) return;
+      const currentPassword = $("profCurPass").value;
+      const newPassword = $("profNewPass").value;
+      $("profCurPass").value = $("profNewPass").value = "";
+      setAlert("profError");
+      setAuthBusy(true);
       try {
-        await JQApi.changePassword($("profCurPass").value, $("profNewPass").value);
-        $("profCurPass").value = "";
-        $("profNewPass").value = "";
-        toast("登录密码修改成功");
+        await JQApi.changePassword(currentPassword, newPassword);
+        announceSessionChange();
+        if (history === historyVersion && (state === current || !state.user)) {
+          showAuthScreen("密码已修改，请使用新密码登录");
+        }
       } catch (err) {
-        $("profError").textContent = err.message;
-        $("profError").classList.remove("hidden");
+        if (state !== current) return;
+        if (err.status === 401 || err.code === "SESSION_CHANGED") {
+          showAuthScreen(err.status === 401 ? "登录会话已失效，请重新登录" : err.message);
+        } else if (!$("profileModal").classList.contains("hidden")) {
+          setAlert("profError", err.message);
+        }
+      } finally {
+        if (history === historyVersion) setAuthBusy(false);
       }
     });
 
     // Admin Users Management
-    $("openCreateUserBtn").addEventListener("click", () => {
-      $("cuUsername").value = "";
-      $("cuDisplayName").value = "";
-      $("cuPassword").value = "";
-      $("cuRole").value = "user";
-      $("cuError").classList.add("hidden");
+    $("openCreateUserBtn").addEventListener("click", async () => {
+      const current = state;
+      if (current.user?.role !== "admin" || !(await verifyIdentity(true)) || state !== current) return;
+      closeModal("createUserModal");
       openModal("createUserModal");
     });
     $("confirmCreateUserBtn").addEventListener("click", async () => {
-      $("cuError").classList.add("hidden");
+      const current = state;
+      if (current.user?.role !== "admin" || !$("cuPassword").reportValidity()) return;
+      setAlert("cuError");
+      const password = $("cuPassword").value;
+      $("cuPassword").value = "";
       try {
         await JQApi.createUser({
           username: $("cuUsername").value.trim(),
           display_name: $("cuDisplayName").value.trim(),
-          password: $("cuPassword").value,
+          password,
           role: $("cuRole").value,
         });
+        if (state !== current) return;
         closeModal("createUserModal");
         toast("用户已创建");
         refreshUsers();
       } catch (err) {
-        $("cuError").textContent = err.message;
-        $("cuError").classList.remove("hidden");
+        if (state === current && !$("createUserModal").classList.contains("hidden")) setAlert("cuError", err.message);
       }
     });
     $("usersTableBody").addEventListener("click", async (e) => {
       const btn = e.target.closest("button[data-uact]");
-      if (!btn) return;
+      const current = state;
+      if (!btn || current.user?.role !== "admin") return;
       const uid = Number(btn.dataset.uid);
       const act = btn.dataset.uact;
       try {
         if (act === "role") {
           await JQApi.updateUser(uid, { role: btn.dataset.val });
+          if (state !== current) return;
           toast("角色权限已更新");
         } else if (act === "active") {
           await JQApi.updateUser(uid, { is_active: btn.dataset.val === "true" });
+          if (state !== current) return;
           toast("账号状态已更新");
         } else if (act === "resetpw") {
-          const pw = window.prompt(`为用户 ${btn.dataset.uname} 设置新密码（至少 6 位）：`);
-          if (!pw) return;
-          await JQApi.updateUser(uid, { new_password: pw });
-          toast("密码已重置");
+          if (!(await verifyIdentity(true)) || state !== current) return;
+          closeModal("resetPasswordModal");
+          current.passwordReset = { uid };
+          $("resetPasswordTitle").textContent = `重置 ${btn.dataset.uname} 的密码`;
+          $("confirmResetPasswordBtn").disabled = false;
+          openModal("resetPasswordModal");
+          $("resetPassword").focus();
+          return;
         }
         refreshUsers();
       } catch (err) {
-        toast(err.message, true);
+        if (state === current) toast(err.message, true);
+      }
+    });
+    $("resetPasswordForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const current = state;
+      const target = current.passwordReset;
+      if (!target || current.user?.role !== "admin" || $("confirmResetPasswordBtn").disabled) return;
+      $("confirmResetPasswordBtn").disabled = true;
+      const password = $("resetPassword").value;
+      $("resetPassword").value = "";
+      setAlert("resetPasswordError");
+      try {
+        await JQApi.updateUser(target.uid, { new_password: password });
+        if (state !== current) return;
+        if (target.uid === current.user.user_id) {
+          showAuthScreen("密码已重置，请重新登录");
+          announceSessionChange();
+        } else {
+          if (current.passwordReset === target) closeModal("resetPasswordModal");
+          toast("密码已重置");
+          refreshUsers();
+        }
+      } catch (err) {
+        if (state === current && current.passwordReset === target) setAlert("resetPasswordError", err.message);
+      } finally {
+        if (state === current && current.passwordReset === target) $("confirmResetPasswordBtn").disabled = false;
       }
     });
 
     // Solver & Mode selection in Submit Modal
     $("solverSelector").querySelectorAll(".solver-opt").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $("solverSelector").querySelectorAll(".solver-opt").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        if (state.selectedSolver !== btn.dataset.solver && $("subSolverMode").value === "mock") $("subSolverMode").value = "auto";
-        state.selectedSolver = btn.dataset.solver;
-        const def = SOLVER_DEFAULTS[state.selectedSolver] || SOLVER_DEFAULTS.custom;
-        $("subEntryFilePath").value = def.entry;
-        renderUploadEntry();
-        $("subExtraArgs").value = def.args;
-        updateCliPreview();
-      });
+      btn.addEventListener("click", () => selectSolver(btn.dataset.solver));
     });
 
     $("submitModeTabs").querySelectorAll(".seg-btn").forEach((tab) => {
@@ -1492,11 +1944,13 @@ bkill 1005`;
     $("confirmSubmitBtn").addEventListener("click", handleSubmitJob);
 
     // Only the direct-writeback mode browses paths on the Master.
-    $("openMasterBrowseBtn").addEventListener("click", () => {
+    $("openMasterBrowseBtn").addEventListener("click", async () => {
+      const current = state;
+      if (!(await verifyIdentity(true)) || state !== current || $("submitModal").classList.contains("hidden")) return;
       openModal("browseModal");
-      loadBrowsePath($("subOperatorDir").value.trim() || "");
+      loadBrowsePath($("subOperatorDir").value.trim() || (current.user.role === "admin" ? "" : current.demoRoot));
     });
-    $("browseRootBtn").addEventListener("click", () => loadBrowsePath(""));
+    $("browseRootBtn").addEventListener("click", () => loadBrowsePath(state.user?.role === "admin" ? "" : state.demoRoot));
     $("browseUpBtn").addEventListener("click", () => loadBrowsePath(state.browseParentPath || ""));
     $("browsePathInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") loadBrowsePath(e.target.value.trim());
@@ -1541,20 +1995,23 @@ bkill 1005`;
     // Hosts Grid actions
     $("hostsGrid").addEventListener("click", async (e) => {
       const btn = e.target.closest("button[data-action]");
-      if (!btn) return;
+      const current = state;
+      if (!btn || current.user?.role !== "admin") return;
       const wid = btn.dataset.wid;
       try {
         if (btn.dataset.action === "drain") {
           const next = btn.dataset.next === "true";
           await JQApi.drainWorker(wid, next);
+          if (state !== current) return;
           toast(next ? `节点 ${wid} 已暂停分发` : `节点 ${wid} 已恢复调度`);
         } else if (btn.dataset.action === "delete-worker") {
           await JQApi.deleteWorker(wid);
+          if (state !== current) return;
           toast(`已移除节点 ${wid}`);
         }
         refreshOverviewAndWorkers();
       } catch (err) {
-        toast(err.message, true);
+        if (state === current) toast(err.message, true);
       }
     });
 
@@ -1564,6 +2021,7 @@ bkill 1005`;
       if (btn) {
         const jid = Number(btn.dataset.jid);
         if (btn.dataset.action === "inspect") openJobDrawer(jid);
+        else if (btn.dataset.action === "download") downloadResult(jid);
         else if (btn.dataset.action === "kill" && !btn.disabled) requestCancel(jid);
         return;
       }
@@ -1573,12 +2031,9 @@ bkill 1005`;
     });
 
     // Job Drawer
-    $("closeDrawerBtn").addEventListener("click", () => {
-      $("jobDrawer").classList.add("hidden");
-      state.drawerJobId = null;
-      state.drawerView = null;
-    });
+    $("closeDrawerBtn").addEventListener("click", closeJobDrawer);
     $("solveScope").addEventListener("change", (e) => {
+      if (!state.drawerView) return;
       state.drawerView.scope = e.target.value;
       renderSolve(state.drawerView);
     });
@@ -1590,6 +2045,7 @@ bkill 1005`;
       renderLogs(state.drawerView);
     });
     $("drawerKillBtn").addEventListener("click", () => requestCancel(state.drawerJobId));
+    $("drawerDownloadZipBtn").addEventListener("click", () => downloadResult(state.drawerJobId));
     $("resolveRetryBtn").addEventListener("click", () => resolveExecution("requeue"));
     $("resolveEndBtn").addEventListener("click", () => resolveExecution("fail"));
     $("drawerFilesList").addEventListener("click", (e) => {
@@ -1601,11 +2057,14 @@ bkill 1005`;
   async function boot() {
     initTheme();
     bindEvents();
+    bindSessionEvents();
+    JQApi.settings().then(applyAuthSettings).catch(() => {});
+    const current = state;
     try {
       const res = await JQApi.me();
-      await enterApp(res.user);
+      if (state === current) enterApp(res);
     } catch {
-      showAuthScreen();
+      if (state === current) showAuthScreen();
     }
   }
 

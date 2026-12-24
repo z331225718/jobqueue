@@ -8,9 +8,9 @@
 
   function newSeries() {
     return {
-      stage: -1, pass: 0, limit: null, target: null, converged: null,
+      stage: -1, pass: 0, profilePass: 0, limit: null, target: null, converged: null,
       passes: new Map(), basis: new Map(), output: null, discrete: null,
-      kind: "", sweep: "", lastTime: null,
+      kind: "", sweep: "", frequencies: new Set(), lastTime: null,
     };
   }
 
@@ -18,7 +18,8 @@
     if (!Number.isSafeInteger(n) || n < 1) return;
     s.pass = Math.max(s.pass, n);
     const info = s.passes.get(n) || { n };
-    if (Number.isFinite(delta)) info.delta = delta;
+    // A convergence table has more precision than a profile footnote.
+    if (Number.isFinite(delta) && (!info.tets || tets || info.delta == null)) info.delta = delta;
     if (Number.isSafeInteger(tets)) info.tets = tets;
     s.passes.set(n, info);
   }
@@ -59,9 +60,15 @@
     } else if ((m = line.match(/\b(?:frequency(?: point)?|sweep point|point)\s*#?\s*(\d+)\s*(?:of|\/)\s*(\d+)\b/i))) {
       if (+m[1] && +m[1] <= +m[2]) s.discrete = { current: +m[1], total: +m[2] };
       stage(4);
-    } else if ((m = line.match(/^Name=['"]Solution - (.+?)['"]$/i)) && s.stage === 4) {
+    } else if ((m = line.match(/^Name=['"]Frequency - ([\d.eE+-]+\s*[kMGT]?Hz)['"]$/i)) && s.kind === "离散") {
+      s.frequencies.add(m[1]);
+      s.lastFrequency = m[1];
+    } else if ((m = line.match(/^Name=['"]Solution - (.+?)['"]$/i))) {
+      stage(4);
       if (s.sweep && s.sweep !== m[1]) {
         s.basis.clear();
+        s.frequencies.clear();
+        s.lastFrequency = null;
         s.kind = "";
         s.discrete = s.output = null;
       }
@@ -70,7 +77,7 @@
       if (/interpolating/i.test(line)) s.kind = "插值";
       else if (/discrete/i.test(line)) s.kind = "离散";
       else if (/\bfast\b/i.test(line)) s.kind = "快速";
-      const points = line.match(/frequency sweep with ([\d,]+) points/i);
+      const points = line.match(/frequency sweep with ([\d,]+) point(?:s|\(s\))?/i);
       if (points) s.output = Number(points[1].replaceAll(",", "")) || null;
       stage(4);
     } else if (/adaptive passes (?:have )?converged/i.test(line)) {
@@ -84,14 +91,16 @@
       stage(1);
     } else if (/Starting Batch Run|Batch Solve\/Save:|Executing REAL solver command|Opening AEDT design|Waiting for license/i.test(line)) {
       stage(0);
-    } else if (/exporting (?:touchstone|s-parameters)/i.test(line)) {
+    } else if (/exporting (?:touchstone|s-parameters)|Touchstone export: Writing to/i.test(line)) {
       stage(5);
     } else {
       const pass = line.match(/\badaptive pass\s*(?:#|:)?\s*(\d+)(?:\s*->\s*pass\s*(\d+))?\b/i);
       const delta = line.match(deltaPattern);
       if (!pass && !delta) return false;
-      const n = pass ? Number(pass[2] || pass[1]) : s.pass;
+      // A complete profile can arrive after per-pass summaries for later passes.
+      const n = pass ? Number(pass[2] || pass[1]) : s.profilePass || s.pass;
       if (!n) return false;
+      if (pass) s.profilePass = n;
       const latest = pass?.[2] && line.match(/DeltaS\s*=\s*\S+\s*->\s*([\d.eE+-]+)/i);
       recordPass(s, n, latest ? +latest[1] : delta ? +delta[1] : undefined);
       const target = line.match(/target\s*[<=]+\s*([\d.eE+-]+)/i);
@@ -106,6 +115,10 @@
   function create() {
     const batch = newSeries();
     const series = new Map();
+    // Sweep IDs in *_SU.txt differ from the parent adaptive solution ID.
+    // Track the observed frequencies separately from solved interpolation bases.
+    const frequencies = new Map();
+    let lastSample = null;
     let latest = "";
     let mock = false;
     let archived = false;
@@ -115,6 +128,14 @@
       if (line.includes("PROTOTYPE SIM ENGINE")) mock = true;
       const key = stream.startsWith("hfss:") ? stream.slice(5) : "";
       if (!key) return readLine(batch, line, ts);
+      const sample = line.match(/^\[HFSS frequency\] ([\d.eE+-]+GHz)$/i);
+      if (sample && !archive) {
+        const group = frequencies.get(key) || new Set();
+        group.add(sample[1]);
+        frequencies.set(key, group);
+        lastSample = { key, frequency: sample[1], count: group.size, ts };
+        return true;
+      }
       const s = series.get(key) || newSeries();
       if (!readLine(s, line, ts)) return false;
       series.set(key, s);
@@ -129,7 +150,11 @@
       const s = series.get(key) || batch;
       // A batch log has no unique setup id. Do not mix it into multiple solutions.
       const single = series.size <= 1;
-      const stage = single ? Math.max(s.stage, batch.stage) : s.stage;
+      const variation = id => id.replace(/_S\d+_V\d+$/i, "");
+      const hasSweepDetails = s.sweep || s.basis.size || s.frequencies.size || s.discrete || (single && batch.discrete);
+      const frequencySample = !selected && !archived && !hasSweepDetails && lastSample &&
+        (!key || variation(key) === variation(lastSample.key)) ? lastSample : null;
+      const stage = Math.max(s.stage, single ? batch.stage : -1, frequencySample ? 4 : -1);
       const kind = s.kind || (single ? batch.kind : "");
       const passes = [...s.passes.values()].sort((a, b) => a.n - b.n);
       const points = [...s.basis.values()].sort((a, b) => a.n - b.n);
@@ -138,22 +163,99 @@
         title: stage === 4 ? kind + "扫频" : stageNames[stage] || "等待求解日志",
         output: s.output ?? (single ? batch.output : null),
         discrete: s.discrete ?? (single ? batch.discrete : null),
-        lastTime: Math.max(s.lastTime || 0, single ? batch.lastTime || 0 : 0),
-        passes, points,
+        lastTime: Math.max(s.lastTime || 0, single ? batch.lastTime || 0 : 0, frequencySample?.ts || 0),
+        passes, points, frequencySample, frequencyCount: s.frequencies.size,
       };
     }
     return { ingest, snapshot };
   }
 
-  function archiveSources(files) {
-    const sources = [];
+  const previewLimit = 256 * 1024;
+
+  function archiveSources(files, entry = "") {
+    const groups = new Map();
+    const project = entry.replaceAll("\\", "/").replace(/\.aedt$/i, "").toLowerCase();
     for (const file of files) {
-      const m = file.path.replaceAll("\\", "/").match(/\.aedtresults\/(.+?)\/(?:temp\/)?(DV\d+_S\d+_V\d+)\/(profile|convergence)\.txt$/i);
-      if (m) sources.push({ path: file.path, stream: "hfss:" + m[1] + "/" + m[2], type: m[3].toLowerCase(), size: file.size });
+      const path = file.path.replaceAll("\\", "/");
+      const native = path.match(/^(.*?)\.aedtresults\/([^/]+)\/(?:temp\/)?(DV\d+_S\d+_V\d+)(?:\/(profile|convergence)\.txt|\.(profile|EMConvData))$/i);
+      const m = native || path.match(/^(.*?)\.aedtexport\/([^/]+)\/([^/]+-DV\d+)\.(prof|conv)$/i);
+      if (!m || (project && m[1].toLowerCase() !== project)) continue;
+      const design = m[2].replace(/\.results$/i, "");
+      const dv = m[3].match(native ? /^DV\d+/i : /DV\d+$/i)[0];
+      const key = [m[1], design, dv].join("/").toLowerCase();
+      if (!groups.has(key)) groups.set(key, { reports: [], exports: [] });
+      const group = groups.get(key);
+      const stream = "hfss:" + m[2] + "/" + m[3];
+      const type = (m[4] || m[5]).toLowerCase();
+      (native ? group.reports : group.exports).push({ path: file.path, stream, type, size: file.size });
     }
-    return sources;
+    // Large native profiles exceed the preview limit. Read the compact AEDT
+    // exports as a pair, without merging two setup IDs or replaying both formats.
+    return [...groups.values()].flatMap(({ reports, exports }) => {
+      const fits = (f) => !(f.size > previewLimit);
+      if (!reports.length) return exports;
+      if (reports.some(f => f.type === "profile" && fits(f)) && reports.every(fits)) return reports;
+      if (exports.some(f => f.type === "prof" && fits(f))) return exports;
+      return reports;
+    });
+  }
+
+  function* archiveLines(source, content) {
+    const lines = content.split(/\r?\n/);
+    if (source.type === "emconvdata") {
+      let pass;
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (line === "$begin 'QuantityValues'") pass = {};
+        else if (line === "$end 'QuantityValues'") {
+          if (pass?.pn && pass.t != null && !pass.frequency) {
+            yield `c(pn=${pass.pn}, t=${pass.t}${pass.dn == null ? "" : ", dn=" + pass.dn})`;
+          }
+          pass = null;
+        } else if (pass) {
+          if (/^Intrinsics=/.test(line)) pass.frequency = line !== "Intrinsics=''";
+          const pn = line.match(/^PassNo=(\d+)$/);
+          if (pn) pass.pn = Number(pn[1]);
+          const value = line.match(/^(SolvedElements|MaxMagDeltaS)\(\s*([\d.eE+-]+)\s*,/);
+          if (value && Number.isFinite(+value[2])) pass[value[1] === "SolvedElements" ? "t" : "dn"] = +value[2];
+        } else if (/^(?:MaxPasses|ConvTarget|IsConverged)=/.test(line)) yield line;
+      }
+      return;
+    }
+    if (source.type === "conv") {
+      let table = false;
+      for (const raw of lines) {
+        const line = raw.trim();
+        let m;
+        if ((m = line.match(/^Maximum\s*:\s*(\d+)$/i))) yield "MaxPasses=" + m[1];
+        else if ((m = line.match(/^Target\s*:\s*([\d.eE+-]+)$/i))) yield "ConvTarget=" + m[1];
+        else if ((m = line.match(/^Converged\s*:\s*(Yes|No)$/i))) yield "IsConverged=" + /^yes$/i.test(m[1]);
+        else if (/^Pass Number\s*\|\s*Solved Elements\s*\|\s*Max Mag\. Delta S/i.test(line)) table = true;
+        else if (table && (m = line.match(/^(\d+)\s*\|\s*(\d+)\s*\|\s*(N\/A|[\d.eE+-]+)\s*\|?$/i))) {
+          yield `c(pn=${m[1]}, t=${m[2]}${/^N/i.test(m[3]) ? "" : ", dn=" + m[3]})`;
+        }
+      }
+      return;
+    }
+    if (source.type === "prof") {
+      for (const raw of lines) {
+        const line = raw.trim();
+        const name = line.match(/^Solution - (.+?)\s+((?:Interpolating|Discrete|Fast) (?:HFSS )?Frequency Sweep)/i);
+        const frequency = line.match(/^Frequency - ([\d.eE+-]+\s*[kMGT]?Hz)\b/i);
+        if (name) {
+          yield `Name='Solution - ${name[1]}'`;
+          yield name[2];
+        } else if (frequency) yield `Name='Frequency - ${frequency[1]}'`;
+        else if (/^(Initial Meshing|Adaptive Meshing|Frequency Sweep)\s+Time:/i.test(line)) {
+          yield "Name='" + line.split(/\s+Time:/i)[0] + "'";
+        } else if (/^(?:Adaptive Pass(?: \d+|es converged)|Max Mag\. Delta S|Basis Element #)/i.test(line)) yield line;
+      }
+      return;
+    }
+    yield* lines;
   }
   function describe(raw) {
+    if (raw.startsWith("[HFSS frequency] ")) return raw.replace("[HFSS frequency] ", "频点记录 · ");
     const line = raw.trim().replace(/^\[HFSS (?:profile|convergence)\]\s*/i, "");
     const basis = line.match(/\bBasis Element\s*#\s*(\d+)\b/i);
     if (basis) {
@@ -174,7 +276,7 @@
     }
     return line.replace(/^Name='(.+)'$/, "$1").replace(/^.*?Design:.*?,\s*/, "");
   }
-  const api = { create, archiveSources, describe };
+  const api = { create, archiveSources, archiveLines, previewLimit, describe };
   if (typeof module !== "undefined") module.exports = api;
   else window.HfssProgress = api;
 })();

@@ -15,6 +15,7 @@ import errno
 import glob
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import mimetypes
@@ -34,7 +35,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -42,12 +42,13 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 # ---------------------------------------------------------------------------
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.6"
+WORKER_VERSION = "2.7"
 _INSTANCE_NAME = "JobQueue.ComputeWorker.v1"
 _PUBLICATION_WAIT_SEC = 600.0
 
@@ -482,28 +483,82 @@ def _worker_instance_lock() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-class MasterClient:
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-        # Bypass any corporate/system HTTP proxy for direct LAN communication
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def valid_worker_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is not None
 
-    def json_request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+
+def valid_worker_key(value: object) -> bool:
+    return (isinstance(value, str) and len(value) >= 32 and value.isascii()
+            and value.isprintable() and value == value.strip())
+
+
+def worker_master_url(value: str) -> str:
+    """Permit cleartext only to a literal loopback address."""
+    invalid_url = "Set the Master URL to HTTPS or local loopback HTTP"
+    try:
+        url = urlsplit(value)
+        hostname, port = url.hostname, url.port
+    except ValueError as exc:
+        raise ValueError(invalid_url) from exc
+    if not hostname or port == 0 or url.username is not None or url.query or url.fragment:
+        raise ValueError(invalid_url)
+    if url.scheme == "https":
+        return url.geturl().rstrip("/")
+    if url.scheme != "http":
+        raise ValueError(invalid_url)
+    try:
+        address = ipaddress.ip_address("127.0.0.1" if hostname == "localhost" else hostname)
+    except ValueError as exc:
+        raise ValueError(invalid_url) from exc
+    if not address.is_loopback:
+        raise ValueError(invalid_url)
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return url._replace(netloc=f"{host}:{port}" if port is not None else host).geturl().rstrip("/")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class MasterClient:
+    def __init__(self, base_url: str, timeout: float = 30.0, *, worker_id: str, worker_key: str) -> None:
+        self.base_url = worker_master_url(base_url)
+        if not valid_worker_id(worker_id):
+            raise ValueError("Worker ID must be 1–128 letters, digits, dots, hyphens or underscores, starting with a letter or digit")
+        if not valid_worker_key(worker_key):
+            raise ValueError("Set JOBQUEUE_WORKER_KEY to your assigned key of at least 32 printable ASCII characters")
+        self.timeout = timeout
+        self._credentials = {"X-JobQueue-Worker-ID": worker_id, "X-JobQueue-Worker-Key": worker_key}
+        # Bypass any corporate/system HTTP proxy for direct LAN communication
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def _request(self, method: str, path: str, *, headers: dict[str, str], execution_id: str | None,
+                 data: bytes | Iterator[bytes] | None = None) -> urllib.request.Request:
+        if not path.startswith("/"):
+            raise ValueError("Master request paths must start with /")
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method.upper())
+        for name, value in self._credentials.items():
+            req.add_unredirected_header(name, value)
+        if execution_id:
+            req.add_unredirected_header("X-JobQueue-Execution-ID", execution_id)
+        return req
+
+    def json_request(self, method: str, path: str, payload: dict[str, Any] | None = None,
+                     *, execution_id: str | None = None) -> dict[str, Any]:
         data = None
         headers = {"Accept": "application/json"}
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        req = self._request(method, path, data=data, headers=headers, execution_id=execution_id)
         with self.opener.open(req, timeout=self.timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
 
-    def download_file(self, path: str, dest: Path, cancelled: threading.Event | None = None) -> None:
-        url = f"{self.base_url}{path}"
-        req = urllib.request.Request(url, method="GET")
+    def download_file(self, path: str, dest: Path, cancelled: threading.Event | None = None,
+                      *, execution_id: str | None = None) -> None:
+        req = self._request("GET", path, headers={}, execution_id=execution_id)
         with self.opener.open(req, timeout=120.0) as resp, dest.open("wb") as f:
             while True:
                 if cancelled is not None and cancelled.is_set():
@@ -513,8 +568,8 @@ class MasterClient:
                     break
                 f.write(chunk)
 
-    def upload_file(self, path: str, field_name: str, file_path: Path) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+    def upload_file(self, path: str, field_name: str, file_path: Path,
+                    *, execution_id: str | None = None) -> dict[str, Any]:
         boundary = f"----JobQueueBoundary{uuid.uuid4().hex}"
         mime = mimetypes.guess_type(str(file_path))[0] or "application/zip"
         head = (
@@ -531,14 +586,14 @@ class MasterClient:
             yield tail
 
         body = chunks()
-        req = urllib.request.Request(
-            url,
+        req = self._request(
+            "POST", path,
             data=body,
             headers={
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
                 "Content-Length": str(len(head) + file_path.stat().st_size + len(tail)),
             },
-            method="POST",
+            execution_id=execution_id,
         )
         try:
             with self.opener.open(req, timeout=180.0) as resp:
@@ -560,6 +615,33 @@ def _retryable_transfer(exc: Exception) -> bool:
 # ---------------------------------------------------------------------------
 # Solver Discovery & Execution (Real + Prototype Mock Engines)
 # ---------------------------------------------------------------------------
+
+
+def infer_solver_version(name: str, exe_path: str) -> str:
+    """Infer a release version from the installation folder, when recognizable."""
+    if not exe_path:
+        return ""
+    if name == "ansys":
+        # ...\v261\...\ansysedt.exe -> 2026.1, ...\v232\... -> 2023.2
+        match = re.search(r"(?:^|[\\/])v(\d{2})(\d)(?:[\\/]|$)", exe_path, re.I)
+        if match:
+            return f"20{match[1]}.{match[2]}"
+    elif name == "ads":
+        # ...\ADS2027\... -> 2027
+        match = re.search(r"(?:^|[\\/])ADS[-_ ]?(\d{4})(?=[\\/]|$)", exe_path, re.I)
+        if match:
+            return match.group(1)
+    elif name == "sigrity":
+        # ...\Sigrity2024.0\... -> 2024.0
+        match = re.search(r"(?:^|[\\/])Sigrity[-_ ]?(\d{4}(?:\.\d+)?)(?=[\\/]|$)", exe_path, re.I)
+        if match:
+            return match.group(1)
+    elif name == "hspice":
+        # ...\Hspice2019.03\... -> 2019.03
+        match = re.search(r"(?:^|[\\/])Hspice[-_ ]?(\d{4}(?:\.\d+)?)(?=[\\/]|$)", exe_path, re.I)
+        if match:
+            return match.group(1)
+    return ""
 
 
 def discover_solvers(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -620,15 +702,13 @@ def discover_solvers(cfg: dict[str, Any]) -> dict[str, Any]:
         discovered[name] = {
             "installed": bool(exe_path),
             "exe": exe_path,
+            "version": infer_solver_version(name, exe_path),
             "mock_supported": True,
             "cmd_template": scfg.get("cmd_template", ""),
         }
-        if name == "ansys" and exe_path:
-            match = re.search(r"(?:^|[\\/])v(\d{2})(\d)(?:[\\/]|$)", exe_path, re.I)
-            if match:
-                discovered[name]["version"] = f"20{match[1]}.{match[2]}"
-            elif scfg.get("version") and configured_exe and Path(configured_exe).is_file():
-                discovered[name]["version"] = str(scfg["version"])
+        if not discovered[name]["version"] and exe_path and scfg.get("version") and configured_exe and Path(configured_exe).is_file():
+            # Explicit config remains a fallback for installs whose folder has no version.
+            discovered[name]["version"] = str(scfg["version"])
     return discovered
 
 
@@ -681,6 +761,42 @@ _HFSS_CONVERGENCE = re.compile(
     r"|c\([^()]*\bpn\s*=\s*\d+[^()]*\))$",
     re.IGNORECASE,
 )
+_HFSS_REPORT = re.compile(r"(DV\d+_S\d+_V\d+)(?:\.(profile|EMConvData))?", re.IGNORECASE)
+_HFSS_PASS_RESULT = re.compile(r"(DV\d+_S\d+)_SD(\d+)_(V\d+)\.su", re.IGNORECASE)
+_HFSS_FREQ_RESULT = re.compile(r"(DV\d+_S\d+_V\d+)_F\d+_SU\.txt", re.IGNORECASE)
+
+
+def _em_convergence(lines: Iterator[str]) -> Iterator[str]:
+    """Translate HFSS 3D's completed, aggregate pass records into convergence.txt events."""
+    row: dict[str, str] | None = None
+    for line in lines:
+        if line == "$begin 'QuantityValues'":
+            row = {}
+        elif line == "$end 'QuantityValues'":
+            # Per-frequency rows repeat a pass number and can have different deltas.
+            if row and "pn" in row and "t" in row and row.get("intrinsics", "''") == "''":
+                delta = ", dn=" + row["dn"] if "dn" in row else ""
+                yield f"c(pn={row['pn']}, t={row['t']}{delta})"
+            row = None
+        elif row is None:
+            if _HFSS_CONVERGENCE.fullmatch(line):
+                yield line
+        elif match := re.fullmatch(r"PassNo\s*=\s*(\d+)", line):
+            row["pn"] = match[1]
+        elif line.startswith("Intrinsics="):
+            row["intrinsics"] = line.partition("=")[2].strip()
+        elif match := re.fullmatch(r"(SolvedElements|MaxMagDeltaS)\(\s*([\d.eE+-]+)\s*,[^)]*\)", line):
+            try:
+                value = float(match[2])
+            except ValueError:
+                continue
+            if not math.isfinite(value) or value < 0:
+                continue
+            if match[1] == "SolvedElements":
+                if value.is_integer():
+                    row["t"] = str(int(value))
+            else:
+                row["dn"] = match[2]
 
 
 class _HfssProgress:
@@ -693,7 +809,7 @@ class _HfssProgress:
         self.cancelled = cancelled
         self.stamps: dict[Path, tuple[int, int, int]] = {}
         self.unread_inputs: dict[Path, tuple[int, int, int]] = {}
-        self.seen: set[tuple[str, str, str]] = set()
+        self.seen: dict[tuple[str, str, str], int] = {}
         self.scan(baseline=True)
 
     def _safe(self, path: Path) -> bool:
@@ -702,32 +818,89 @@ class _HfssProgress:
         except (OSError, RuntimeError, ValueError):
             return False
 
-    def _dirs(self, parent: Path) -> Iterator[Path]:
+    def _entries(self, parent: Path) -> Iterator[Path]:
         if not self._safe(parent):
             return
         try:
             for path in parent.iterdir():
                 if self.cancelled.is_set():
                     break
-                if path.is_dir() and self._safe(path):
-                    yield path
+                yield path
         except OSError:
             return  # Temporary directories can be moved between enumeration and open.
 
     def scan(self, *, baseline: bool = False, final: bool = False) -> None:
-        for design in self._dirs(self.root):
+        for design in self._entries(self.root):
+            if not self._safe(design) or not design.is_dir():
+                continue
             for parent in (design / "temp", design):
-                for folder in self._dirs(parent):
-                    if not re.fullmatch(r"DV\d+_S\d+_V\d+", folder.name, re.IGNORECASE):
+                for item in self._entries(parent):
+                    if item.name.lower().endswith((".su", "_su.txt")):
+                        try:
+                            self._summary(item, design.name, baseline)
+                        except OSError:
+                            pass  # A writer may still hold the file.
                         continue
-                    stream = f"hfss:{design.name}/{folder.name}"
-                    for kind in ("profile", "convergence"):
-                        path = folder / f"{kind}.txt"
+                    match = _HFSS_REPORT.fullmatch(item.name)
+                    if not match or not self._safe(item):
+                        continue
+                    stream = f"hfss:{design.name}/{match[1]}"
+                    # HFSS 3D stores sibling files. 3D Layout uses a directory
+                    # with the same solution ID and two .txt files inside.
+                    paths = [item] if match[2] else [item / "profile.txt", item / "convergence.txt"]
+                    for path in paths:
+                        kind = "profile" if path.suffix.lower() == ".profile" or path.name == "profile.txt" else "convergence"
                         try:
                             if self._safe(path) and path.is_file():
                                 self._read(path, stream, kind, baseline, final)
                         except OSError:
                             continue  # A sharing violation is retried at the next sample.
+
+    def _summary(self, path: Path, design: str, baseline: bool) -> None:
+        """Individual solutions can appear minutes before the full profile is flushed."""
+        adaptive = _HFSS_PASS_RESULT.fullmatch(path.name)
+        frequency = _HFSS_FREQ_RESULT.fullmatch(path.name)
+        if not adaptive and not frequency:
+            return
+        info = path.stat(follow_symlinks=False)
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if self.stamps.get(path) == stamp or not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+            return
+        if not self._safe(path):
+            return
+        if baseline:
+            self.stamps[path] = stamp
+            return
+        with path.open("rb") as f:
+            text = f.read(16385).decode("ascii", errors="replace")
+        self.stamps[path] = stamp
+        if len(text) > 16384 or not text.lstrip().startswith("VersionID HFSS"):
+            return
+        fields = dict(re.findall(r"(?m)^[ \t]*(Success|NumTets|Frequency|NumberFrequencies)[ \t]+(\S+)[ \t]*\r?$", text))
+        if fields.get("Success") != "1" or fields.get("NumberFrequencies") != "1":
+            return
+        if adaptive:
+            tets = fields.get("NumTets", "")
+            if not re.fullmatch(r"[1-9]\d{0,14}", tets):
+                return
+            solution = f"{adaptive[1]}_{adaptive[3]}"
+            kind = "convergence"
+            line = f"c(pn={adaptive[2]}, t={tets})"
+        else:
+            try:
+                hz = float(fields.get("Frequency", ""))
+            except ValueError:
+                return
+            if not math.isfinite(hz) or hz < 0:
+                return
+            solution = frequency[1]
+            kind = "frequency"
+            line = f"{hz / 1e9:.12g}GHz"
+        stream = f"hfss:{design}/{solution}"
+        key = (stream, kind, line)
+        if key not in self.seen:
+            self.seen[key] = 1
+            self.emit_log(f"[HFSS {kind}] {line}", stream)
 
     def _read(self, path: Path, stream: str, kind: str, baseline: bool, final: bool) -> None:
         info = path.stat()
@@ -740,8 +913,25 @@ class _HfssProgress:
             # A file locked during the initial snapshot is still old input.
             return
         pattern = _HFSS_PROFILE if kind == "profile" else _HFSS_CONVERGENCE
-        # HFSS rewrites tables, so a byte offset can miss in-place changes.
-        # Deduplicate across rewrites and the move from temp/ to the final directory.
+        lines = self._lines(path, baseline or final)
+        if path.suffix.lower() == ".emconvdata":
+            lines = _em_convergence(lines)
+        # A reused profile can append a second sweep with identical headers.
+        # Count occurrences to suppress old input and rewrites without losing those headers.
+        counts: dict[str, int] = {}
+        for line in lines:
+            if not pattern.search(line):
+                continue
+            key = (stream, kind, line)
+            counts[line] = counts.get(line, 0) + 1
+            if counts[line] > self.seen.get(key, 0):
+                self.seen[key] = counts[line]
+                if not baseline:
+                    self.emit_log(f"[HFSS {kind}] {line}", stream)
+        self.unread_inputs.pop(path, None)
+        self.stamps[path] = stamp
+
+    def _lines(self, path: Path, allow_partial: bool) -> Iterator[str]:
         with path.open("rb") as f:
             while raw := f.readline(4097):
                 if self.cancelled.is_set():
@@ -752,18 +942,9 @@ class _HfssProgress:
                             return
                         raw = f.readline(4097)
                     continue
-                if not (baseline or final or raw.endswith(b"\n")):
+                if not (allow_partial or raw.endswith(b"\n")):
                     break
-                line = _decode_console_line(raw).strip().lstrip("\ufeff")
-                if not pattern.search(line):
-                    continue
-                key = (stream, kind, line)
-                if key not in self.seen:
-                    self.seen.add(key)
-                    if not baseline:
-                        self.emit_log(f"[HFSS {kind}] {line}", stream)
-        self.unread_inputs.pop(path, None)
-        self.stamps[path] = stamp
+                yield _decode_console_line(raw).strip().lstrip("\ufeff")
 
 
 def _sha256_file(path: Path) -> str:
@@ -1123,15 +1304,15 @@ def execute_job(
     control = control or _JobControl(job)
     jid = control.job_id
     execution_id = control.execution_id
-    suffix = "?" + urllib.parse.urlencode({"execution_id": execution_id}) if execution_id else ""
+    attempt = {"execution_id": execution_id} if execution_id else {}
 
     def api(action: str) -> str:
-        return f"/api/jobs/{jid}/{action}{suffix}"
+        return f"/api/jobs/{jid}/{action}"
 
     def error_detail(exc: Exception) -> str:
         message = str(exc)
         if execution_id:
-            message = message.replace(suffix, "").replace(str(execution_id), "[redacted]")
+            message = message.replace(str(execution_id), "[redacted]")
         return message
 
     nonce = uuid.uuid4().hex[:8]
@@ -1167,7 +1348,7 @@ def execute_job(
             batch = list(pending_logs)
             pending_logs.clear()
         try:
-            res = client.json_request("POST", api("logs"), {"lines": batch})
+            res = client.json_request("POST", api("logs"), {"lines": batch}, **attempt)
             if res.get("cancel_requested"):
                 cancelled_flag.set()
         except Exception as exc:
@@ -1186,7 +1367,7 @@ def execute_job(
 
     def acknowledge_start() -> None:
         check_cancelled()
-        started = client.json_request("POST", api("started"), {"worker_id": worker_id})
+        started = client.json_request("POST", api("started"), {"worker_id": worker_id}, **attempt)
         if started["job"].get("cancel_requested"):
             cancelled_flag.set()
         check_cancelled()
@@ -1198,7 +1379,7 @@ def execute_job(
         while True:
             check_cancelled()
             try:
-                client.upload_file(api("result"), "archive", result_zip)
+                client.upload_file(api("result"), "archive", result_zip, **attempt)
                 return
             except Exception as exc:
                 conflict = isinstance(exc, urllib.error.HTTPError) and exc.code == 409
@@ -1214,7 +1395,7 @@ def execute_job(
                 while True:
                     check_cancelled()
                     try:
-                        state = client.json_request("POST", api("logs"), {"lines": []})
+                        state = client.json_request("POST", api("logs"), {"lines": []}, **attempt)
                     except Exception as poll_error:
                         if not _retryable_transfer(poll_error):
                             raise
@@ -1253,6 +1434,11 @@ def execute_job(
     flusher_thread.start()
 
     try:
+        solver = job["solver"]
+        solver_mode = job.get("solver_mode", "auto")
+        if solver == "custom" and (os.environ.get("JOBQUEUE_ALLOW_CUSTOM") != "1"
+                                   or solver_mode not in ("auto", "real")):
+            raise RuntimeError("Custom commands require JOBQUEUE_ALLOW_CUSTOM=1 and auto or real mode")
         emit_log(f"[Worker {socket.gethostname()}] Preparing isolated scratch: {work_dir}")
         if execution_id:
             _preflight(job, scratch_root, staged=False)
@@ -1262,7 +1448,7 @@ def execute_job(
         # 1. Stage-in input.zip
         check_cancelled()
         work_dir.mkdir(parents=True, exist_ok=True)
-        client.download_file(api("input.zip"), input_zip, cancelled_flag)
+        client.download_file(api("input.zip"), input_zip, cancelled_flag, **attempt)
         with zipfile.ZipFile(input_zip, "r") as zf:
             for info in zf.infolist():
                 check_cancelled()
@@ -1281,8 +1467,6 @@ def execute_job(
         staging = False
 
         # 2. Decide REAL vs PROTOTYPE MOCK
-        solver = job["solver"]
-        solver_mode = job.get("solver_mode", "auto")
         solver_info = solvers.get(solver, {})
         has_real_exe = bool(solver_info.get("installed") and solver_info.get("exe"))
 
@@ -1377,6 +1561,7 @@ def execute_job(
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.STDOUT,
                 "shell": (solver == "custom"),
+                "env": {name: value for name, value in os.environ.items() if not name.upper().startswith("JOBQUEUE_")},
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -1551,7 +1736,7 @@ def execute_job(
         else:
             final_status = "CANCELLED" if cancelled_flag.is_set() else "FAILED"
             error_message = error_detail(exc)
-            emit_log(f"[Worker ERROR] {exc}", "stderr")
+            emit_log(f"[Worker ERROR] {error_message}", "stderr")
     finally:
         stop_flusher.set()
         flusher_thread.join(timeout=2.0)
@@ -1582,7 +1767,7 @@ def execute_job(
             }
         while not superseded.is_set():
             try:
-                client.json_request("POST", api(action), payload)
+                client.json_request("POST", api(action), payload, **attempt)
                 break
             except Exception as exc:
                 print(f"[Job {jid}] Failed to report {action} to Master: {error_detail(exc)}")
@@ -1610,7 +1795,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="JobQueue Zero-Residue Windows Compute Worker")
-    parser.add_argument("--server", default="", help="Master URL, e.g. http://192.168.71.113:8000")
+    parser.add_argument("--server", default="", help="Master HTTPS URL (HTTP is allowed for loopback only)")
     parser.add_argument("--config", default=str(Path(__file__).resolve().parent / "worker_config.json"))
     parser.add_argument("--scratch", default="", help="Scratch directory for ephemeral job runs")
     parser.add_argument("--cores", type=int, default=0, help="Override advertised CPU core count")
@@ -1631,7 +1816,11 @@ def _run_worker(args: argparse.Namespace) -> None:
     hb_interval = float(cfg.get("heartbeat_interval_sec", DEFAULT_CONFIG["heartbeat_interval_sec"]))
 
     hostname = socket.gethostname()
-    worker_id = (args.worker_id or f"win-{hostname.lower()}").strip()
+    worker_id = (args.worker_id or os.environ.get("JOBQUEUE_WORKER_ID") or f"win-{hostname.lower()}").strip()
+    try:
+        client = MasterClient(server_url, worker_id=worker_id, worker_key=os.environ.get("JOBQUEUE_WORKER_KEY", ""))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     scratch_root = (
         Path(args.scratch).resolve()
         if args.scratch
@@ -1649,7 +1838,6 @@ def _run_worker(args: argparse.Namespace) -> None:
         tags.append(ver_tag)
     solvers = discover_solvers(cfg)
 
-    client = MasterClient(server_url)
     print(f"[JobQueue Worker] Host={hostname} | ID={worker_id} | Cores={cpu_cores} "
           f"(physical={physical_cores}, logical={logical_cores})")
     print(f"[JobQueue Worker] Master={server_url}")
@@ -1714,12 +1902,15 @@ def _run_worker(args: argparse.Namespace) -> None:
             current = active_job
             try:
                 metrics = collect_metrics()
+                attempt = {}
                 if current and current.execution_id:
-                    metrics.update(job_id=current.job_id, execution_id=current.execution_id)
+                    metrics["job_id"] = current.job_id
+                    attempt["execution_id"] = current.execution_id
                 reply = client.json_request(
                     "POST",
                     f"/api/workers/{worker_id}/heartbeat",
                     metrics,
+                    **attempt,
                 )
                 if current and current.execution_id and reply.get("cancel_requested"):
                     current.cancelled.set()

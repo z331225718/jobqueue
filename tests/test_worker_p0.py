@@ -48,6 +48,35 @@ def test_discover_legacy_aedt_version_folder(tmp_path):
     assert solvers["ansys"]["version"] == "2026.1"
 
 
+@pytest.mark.parametrize("name,rel,expected", [
+    ("ansys", "AnsysEM/v232/Win64/ansysedt.exe", "2023.2"),
+    ("ads", "Keysight/ADS2027/bin/hpeesofsim.exe", "2027"),
+    ("sigrity", "Cadence/Sigrity2024.0/tools/bin/PowerSI.exe", "2024.0"),
+])
+def test_discover_reports_version_from_solver_exe_path(tmp_path, name, rel, expected):
+    exe = tmp_path / rel
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    solvers = worker.discover_solvers({"solvers": {name: {"exe": str(exe)}}})
+    assert solvers[name]["version"] == expected
+    assert solvers[name]["installed"] is True
+
+
+def test_discover_always_reports_version_field(tmp_path):
+    ansys = tmp_path / "custom/ansysedt.exe"
+    ansys.parent.mkdir(parents=True)
+    ansys.touch()
+    hspice = tmp_path / "bin/hspice.exe"
+    hspice.parent.mkdir(parents=True)
+    hspice.touch()
+    solvers = worker.discover_solvers({"solvers": {
+        "ansys": {"exe": str(ansys)},
+        "hspice": {"exe": str(hspice)},
+    }})
+    assert solvers["ansys"]["installed"] is True and solvers["ansys"]["version"] == ""
+    assert solvers["hspice"]["installed"] is True and solvers["hspice"]["version"] == ""
+
+
 @pytest.mark.parametrize("args", [
     '-MachineList "list=x"', 'model:Nominal -local', "-Auto", "-REMOTE", "/Distributed",
     '"-BatchOptions" test', "'-runscript'", '-logfile=other.log', "numcores=24",
@@ -83,36 +112,37 @@ class FakeMaster:
         self.metrics = []
         self.payload = {}
 
-    def request(self, path):
+    def request(self, path, execution_id):
+        assert execution_id == self.job["execution_id"]
+        assert not urllib.parse.urlsplit(path).query
         self.requests.append(path)
         action = urllib.parse.urlsplit(path).path.split("/")[-1]
         if action == self.error_at:
             raise urllib.error.HTTPError(path, 409, "expired", {}, None)
         return action
 
-    def json_request(self, method, path, payload):
-        action = self.request(path)
+    def json_request(self, method, path, payload, *, execution_id):
+        action = self.request(path, execution_id)
         self.payload[action] = payload
         if action == "logs":
             self.metrics.extend(json.loads(item["line"]) for item in payload["lines"] if item["stream"] == "resources")
         cancelled = self.cancel_at == action
         return {"job": {"cancel_requested": cancelled}, "cancel_requested": cancelled}
 
-    def download_file(self, path, dest, cancelled):
-        self.request(path)
+    def download_file(self, path, dest, cancelled, *, execution_id):
+        self.request(path, execution_id)
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("case.aedt", "fixture")
 
-    def upload_file(self, path, name, archive):
-        self.request(path)
+    def upload_file(self, path, name, archive, *, execution_id):
+        self.request(path, execution_id)
         assert archive.is_file()
 
     def run(self, tmp_path, installed=True):
         solvers = {"ansys": {"exe": "not-a-real-solver.exe", "installed": installed}}
         worker.execute_job(self, "node", tmp_path, solvers, self.job)
         assert not list(tmp_path.iterdir())
-        assert all(urllib.parse.parse_qs(urllib.parse.urlsplit(p).query) == {"execution_id": ["attempt+1"]}
-                   for p in self.requests)
+        assert self.requests
         return [urllib.parse.urlsplit(p).path.split("/")[-1] for p in self.requests]
 
 
@@ -213,7 +243,7 @@ def test_streaming_multipart_content_length(tmp_path, monkeypatch):
     archive = tmp_path / "output.zip"
     data = b"abcdef" * 400000
     archive.write_bytes(data)
-    client = worker.MasterClient("http://127.0.0.1:1")
+    client = worker.MasterClient("http://127.0.0.1:1", worker_id="node", worker_key="x" * 40)
 
     def consume(req, timeout):
         assert not isinstance(req.data, bytes)
@@ -247,8 +277,8 @@ def test_result_delivery_respects_publication_state(master, tmp_path, monkeypatc
     probes = []
     original = master.json_request
 
-    def upload(path, name, archive):
-        master.request(path)
+    def upload(path, name, archive, *, execution_id):
+        master.request(path, execution_id)
         sent.append((archive, archive.read_bytes()))
         if len(sent) == 1:
             if condition == "network":
@@ -257,11 +287,11 @@ def test_result_delivery_respects_publication_state(master, tmp_path, monkeypatc
             raise urllib.error.HTTPError(path, code, path, {}, None)
         assert sent[0] == sent[1]
 
-    def request(method, path, payload):
-        reply = original(method, path, payload)
+    def request(method, path, payload, *, execution_id):
+        reply = original(method, path, payload, execution_id=execution_id)
         if not sent or (probes and condition != "pending") or threading.current_thread() is not threading.main_thread():
             return reply
-        if "/logs?" not in path or payload["lines"]:
+        if not path.endswith("/logs") or payload["lines"]:
             return reply
         probes.append(path)
         assert sent[0][0].is_file()

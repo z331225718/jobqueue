@@ -35,7 +35,18 @@ test("older workers provide commands and echo independently, attempts reset read
   report.ingest({ line: "[AEDT] localhost RAM: 33%, 1 core, 0 GPUs" });
   assert.deepEqual(report.snapshot({}).accepted, { cores: 1, percent: 33 });
   report.ingest({ line: "[Worker another] Preparing isolated scratch: work/" });
-  assert.deepEqual(report.snapshot({}), { configured: null, accepted: null, measured: null, reserved: false });
+  assert.deepEqual(report.snapshot({}), { configured: null, accepted: null, measured: null, reserved: false, samples: [] });
+});
+
+test("latest activity samples are bounded and scoped to one launch", () => {
+  const report = create();
+  for (let ts = 1; ts <= 100; ts++) report.ingest({ stream: "resources", ts, line: '{"cpu_cores":13.95}' });
+  const { samples } = report.snapshot({});
+  assert.equal(samples.length, 90);
+  assert.equal(samples[0].ts, 11);
+  assert.equal(samples.at(-1).cpu, 13.95);
+  report.ingest({ line: "[Worker zzm] Preparing isolated scratch: work/" });
+  assert.equal(report.snapshot({}).samples.length, 0);
 });
 
 test("invalid or unavailable counters stay distinct from measured zero", () => {

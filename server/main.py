@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
+import re
 import socket
-import sqlite3
+import stat
 import string
 import tempfile
 import time
@@ -15,17 +17,19 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from worker.worker import validate_aedt_args
 
-from . import auth, bootstrap, db, demo_templates, placement, scheduler, storage, via_receipt
+from . import auth, bootstrap, db, demo_templates, placement, projects, scheduler, storage, via_receipt, worker_auth
 from .config import (
     DEMO_ROOT,
-    PORT,
     QUEUES,
     STAGING_DIR,
     STATIC_DIR,
@@ -54,6 +58,50 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="JobQueue LAN Control Plane", version="0.1.0", lifespan=lifespan)
+
+
+async def _authorize_upload(request: Request) -> None:
+    # FastAPI normally parses multipart files before resolving dependencies.
+    # Reject an unknown sender before spooling, then recheck in the handler
+    # because a session or lease may change during a long upload.
+    if request.method != "POST":
+        return
+    path = request.url.path
+    if path == "/api/jobs/submit_upload":
+        await asyncio.to_thread(auth.require_user, request)
+        limit = storage.MAX_ARCHIVE_UNCOMPRESSED_BYTES
+    elif re.fullmatch(r"/api/jobs/[^/]+/result", path):
+        worker_auth.require_worker(request)
+        worker_auth.require_execution(request)
+        limit = storage.MAX_ARCHIVE_BYTES
+    else:
+        return
+    size = request.headers.get("content-length")
+    if size is not None:
+        if not size.isascii() or not size.isdecimal() or len(size) > 20:
+            raise HTTPException(400, "无效的上传长度")
+        # Allow room for the form fields and multipart boundaries.
+        if int(size) > limit + 8 * 1024**2:
+            raise HTTPException(413, "上传请求超过大小限制")
+
+
+@app.middleware("http")
+async def private_responses(request: Request, call_next):
+    try:
+        await _authorize_upload(request)
+    except HTTPException as exc:
+        response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+    except db.DispatchConflict as exc:
+        response = await dispatch_conflict(request, exc)
+    else:
+        response = await call_next(request)
+    if request.url.path.startswith("/api/") or request.url.path == "/":
+        response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -92,7 +140,6 @@ class WorkerRegisterReq(WorkerMetrics):
 
 class WorkerHeartbeatReq(WorkerMetrics):
     job_id: int | None = Field(None, gt=0)
-    execution_id: str = ""
     total_ram_gb: float | None = Field(None, gt=0, allow_inf_nan=False)
     scratch_free_gb: float | None = Field(None, ge=0, allow_inf_nan=False)
     ip_address: str | None = None
@@ -190,12 +237,12 @@ class JobAckReturnReq(BaseModel):
 
 class LoginReq(BaseModel):
     username: str
-    password: str
+    password: SecretStr
 
 
 class RegisterReq(BaseModel):
     username: str
-    password: str
+    password: SecretStr
     display_name: str = ""
     default_operator_host: str = ""
 
@@ -206,13 +253,17 @@ class ProfileUpdateReq(BaseModel):
 
 
 class PasswordChangeReq(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: SecretStr
+    new_password: SecretStr
+
+
+class TokenPasswordReq(BaseModel):
+    password: SecretStr
 
 
 class AdminCreateUserReq(BaseModel):
     username: str
-    password: str
+    password: SecretStr
     display_name: str = ""
     role: str = "user"
     default_operator_host: str = ""
@@ -222,7 +273,7 @@ class AdminUpdateUserReq(BaseModel):
     role: str | None = None
     is_active: bool | None = None
     display_name: str | None = None
-    new_password: str | None = None
+    new_password: SecretStr | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -231,13 +282,17 @@ class AdminUpdateUserReq(BaseModel):
 
 
 def _infer_master_url(request: Request) -> str:
-    host_header = (request.headers.get("host") or "").strip()
-    if host_header and not host_header.startswith("127.0.0.1") and not host_header.startswith("localhost"):
-        scheme = request.url.scheme or "http"
-        return f"{scheme}://{host_header}"
-    lan_ips = get_lan_ips()
-    ip = lan_ips[0] if lan_ips else "127.0.0.1"
-    return f"http://{ip}:{PORT}"
+    # This URL is embedded in generated .bat and PowerShell scripts. Never
+    # interpolate a free-form Host header or silently downgrade TLS to HTTP.
+    url = os.getenv("JOBQUEUE_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    if not re.fullmatch(r"https?://(?:[\w.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?", url, flags=re.ASCII):
+        raise HTTPException(400, "主控地址格式错误")
+    try:
+        if urlsplit(url).port == 0:
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(400, "主控端口无效") from exc
+    return url
 
 
 def _validate_job_params(solver: str, queue: str, solver_mode: str, return_mode: str) -> None:
@@ -272,6 +327,41 @@ def _job_staging_dir(job_id: int) -> Path:
     return d
 
 
+def _check_solver_access(user: dict[str, Any], solver: str, mode: str) -> None:
+    if solver == "custom":
+        if user["role"] != "admin" or os.getenv("JOBQUEUE_ALLOW_CUSTOM") != "1":
+            raise HTTPException(403, "未获自定义命令执行权限")
+        if mode == "mock":
+            raise HTTPException(400, "自定义命令不支持模拟模式")
+
+
+def _accept_input(jid: int, path: Path, manifest: dict[str, Any]) -> None:
+    if not db.set_job_input_package(jid, str(path), manifest):
+        # Cancellation can win while a large project is still being packaged.
+        path.unlink(missing_ok=True)
+
+
+def _purge_terminal_input(job: dict[str, Any]) -> None:
+    if job["status"] not in db.TERMINAL_STATUSES or not job["input_zip_path"]:
+        return
+    # Never unlink an arbitrary path recorded by an old installation. A
+    # concurrent Windows download can still have the staged file open.
+    path = STAGING_DIR / str(job["job_id"]) / "input.zip"
+    if path == Path(job["input_zip_path"]):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logging.getLogger(__name__).warning("暂存输入包清理失败，作业号 %s", job["job_id"], exc_info=True)
+
+
+def _readable_job(job_id: int, user: dict[str, Any]) -> dict[str, Any]:
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    _assert_job_owner_or_admin(job, user)
+    return job
+
+
 def _assert_job_owner_or_admin(job: dict[str, Any], current_user: dict[str, Any]) -> None:
     if current_user.get("role") == "admin":
         return
@@ -280,22 +370,46 @@ def _assert_job_owner_or_admin(job: dict[str, Any], current_user: dict[str, Any]
     raise HTTPException(status_code=403, detail="无权操作他人仿真任务")
 
 
-def _issue_session_response(request: Request, user: dict[str, Any]) -> JSONResponse:
-    raw_tok, tok_hash = auth.generate_session_token()
-    expires_at = time.time() + auth.SESSION_TTL_SEC
-    ua = request.headers.get("user-agent", "")
-    logged_user = db.record_user_login_and_session(
-        user_id=int(user["user_id"]),
-        token_hash=tok_hash,
-        expires_at=expires_at,
-        user_agent=ua,
+def _auth_response(content: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(content, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+def _auth_user(user: dict[str, Any]) -> dict[str, Any]:
+    return {**user, "allow_custom": user["role"] == "admin" and os.getenv("JOBQUEUE_ALLOW_CUSTOM") == "1"}
+
+
+def _clear_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=auth.SESSION_COOKIE_NAME, path="/", secure=auth.secure_cookie(request), httponly=True, samesite="lax",
     )
-    resp = JSONResponse({"user": logged_user or user, "session_token": raw_tok})
+
+
+def _issue_session_response(
+    request: Request,
+    user_id: int,
+    credentials_version: int,
+    *,
+    include_api_token: bool = False,
+    reservation: db.PasswordAttemptReservation | None = None,
+) -> JSONResponse:
+    raw_token, token_hash = auth.generate_session_token()
+    logged_user = db.record_user_login_and_session(
+        user_id=user_id,
+        credentials_version=credentials_version,
+        token_hash=token_hash,
+        user_agent=request.headers.get("user-agent", ""),
+        include_api_token=include_api_token,
+        reservation=reservation,
+    )
+    if logged_user is None:
+        raise HTTPException(status_code=401, detail="账号凭据已更新，请重新登录")
+    resp = _auth_response({"user": _auth_user(logged_user), "session_context": auth.session_context(token_hash)})
     resp.set_cookie(
         key=auth.SESSION_COOKIE_NAME,
-        value=raw_tok,
+        value=raw_token,
         max_age=auth.SESSION_TTL_SEC,
         httponly=True,
+        secure=auth.secure_cookie(request),
         samesite="lax",
         path="/",
     )
@@ -307,156 +421,262 @@ def _issue_session_response(request: Request, user: dict[str, Any]) -> JSONRespo
 # ---------------------------------------------------------------------------
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError) -> Response:
+    route_path = getattr(request.scope.get("route"), "path", request.url.path)
+    if not route_path.startswith(("/api/auth/", "/api/users")):
+        return await request_validation_exception_handler(request, exc)
+    errors = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return _auth_response({"detail": errors}, 422)
+
+
+@app.exception_handler(db.AuthenticationChanged)
+async def authentication_changed(_request: Request, _exc: db.AuthenticationChanged) -> JSONResponse:
+    return _auth_response({"detail": "账号凭据已更新，请重新登录"}, 401)
+
+
+@app.exception_handler(db.AdministratorRequired)
+async def administrator_required(_request: Request, _exc: db.AdministratorRequired) -> JSONResponse:
+    return _auth_response({"detail": "需要管理员权限"}, 403)
+
+
+def _checked_new_password(password: SecretStr) -> str:
+    raw_password = password.get_secret_value()
+    error = auth.new_password_error(raw_password)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return raw_password
+
+
+def _require_password_attempt(request: Request, scope: str, account: str) -> db.PasswordAttemptReservation:
+    source = request.client.host if request.client else ""
+    retry_after, reservation = db.reserve_password_attempt(scope, account.lower(), source)
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail="尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    return reservation
+
+
+def _recheck_password(
+    request: Request, current_user: dict[str, Any], password: SecretStr,
+) -> tuple[int, db.PasswordAttemptReservation]:
+    reservation = _require_password_attempt(request, "recheck", current_user["username"])
+    row = db.get_user_auth_row(current_user["username"])
+    if row is None or not auth.verify_password(password.get_secret_value(), row["password_hash"]):
+        db.audit_password_failure("password_recheck_failed", current_user["user_id"])
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    return row["credentials_version"], reservation
+
+
+@app.get("/api/auth/settings")
+def api_auth_settings() -> JSONResponse:
+    return _auth_response({
+        "registration_enabled": auth.registration_enabled(),
+        "min_password_length": auth.PASSWORD_MIN_LENGTH,
+    })
+
+
 @app.post("/api/auth/login")
 def api_auth_login(req: LoginReq, request: Request) -> JSONResponse:
+    auth.validate_browser_origin(request)
     username = req.username.strip()
-    row = db.get_user_auth_row(username)
-    if row is None or not auth.verify_password(req.password, row["password_hash"]):
+    valid_username = auth.USERNAME_RE.fullmatch(username) is not None
+    reservation = _require_password_attempt(request, "login", username if valid_username else "")
+    row = db.get_user_auth_row(username) if valid_username else None
+    stored_hash = row["password_hash"] if row is not None else auth.DUMMY_PASSWORD_HASH
+    verified = auth.verify_password(req.password.get_secret_value(), stored_hash)
+    if row is None or not verified:
+        db.audit_password_failure("login_failed", row["user_id"] if row is not None else None)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     if not row["is_active"]:
+        db.audit_password_failure("login_disabled", row["user_id"])
         raise HTTPException(status_code=403, detail="该账号已被管理员禁用")
-    return _issue_session_response(request, row)
+    cli_login = (
+        request.headers.get("x-jq-client") == "cli"
+        and "origin" not in request.headers
+        and "sec-fetch-site" not in request.headers
+    )
+    return _issue_session_response(
+        request, row["user_id"], row["credentials_version"], include_api_token=cli_login, reservation=reservation,
+    )
 
 
 @app.post("/api/auth/register")
 def api_auth_register(req: RegisterReq, request: Request) -> JSONResponse:
+    auth.validate_browser_origin(request)
+    if not auth.registration_enabled():
+        raise HTTPException(status_code=403, detail="当前站点未开放注册，请联系管理员开通账号")
     username = req.username.strip()
-    if not auth.USERNAME_RE.match(username):
+    if not auth.USERNAME_RE.fullmatch(username):
         raise HTTPException(status_code=400, detail="用户名需为 2-32 位字母、数字、下划线或点/短横线")
-    if len(req.password) < 6:
-        raise HTTPException(status_code=400, detail="密码长度至少 6 位")
-    display_name = req.display_name.strip() or username
     try:
         user = db.create_user(
             username=username,
-            display_name=display_name,
-            password_hash=auth.hash_password(req.password),
+            display_name=req.display_name.strip() or username,
+            password_hash=auth.hash_password(_checked_new_password(req.password)),
             role="user",
-            api_token=auth.generate_api_token(),
             default_operator_host=req.default_operator_host.strip(),
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail=f"用户名 '{username}' 已存在") from exc
-    return _issue_session_response(request, user)
+    except db.UsernameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _issue_session_response(request, user["user_id"], credentials_version=0)
 
 
 @app.post("/api/auth/logout")
 def api_auth_logout(request: Request) -> JSONResponse:
-    cookie_tok = (request.cookies.get(auth.SESSION_COOKIE_NAME) or "").strip()
-    if cookie_tok:
-        db.delete_session(auth.hash_session_token(cookie_tok))
-    resp = JSONResponse({"ok": True})
-    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    credential = auth.request_credential(request)
+    if credential is not None:
+        if credential.kind == "cookie":
+            auth.check_cookie_context(request, credential)
+        if credential.kind != "api":
+            db.delete_session(credential.value)
+    resp = _auth_response({"ok": True})
+    if credential is None or credential.kind == "cookie":
+        _clear_session_cookie(resp, request)
     return resp
 
 
 @app.get("/api/auth/me")
-def api_auth_me(current_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
-    return {"user": current_user}
+def api_auth_me(request: Request, current_user: dict[str, Any] = Depends(auth.require_user)) -> JSONResponse:
+    credential = auth.require_credential(request)
+    context = auth.session_context(credential.value) if credential.kind == "cookie" else None
+    return _auth_response({"user": _auth_user(current_user), "session_context": context})
 
 
 @app.post("/api/auth/profile")
 def api_auth_profile(
     req: ProfileUpdateReq,
+    request: Request,
     current_user: dict[str, Any] = Depends(auth.require_user),
-) -> dict[str, Any]:
+) -> JSONResponse:
     updated = db.update_user_profile(
-        int(current_user["user_id"]),
+        auth.require_credential(request),
         display_name=req.display_name.strip() or current_user["username"],
         default_operator_host=req.default_operator_host.strip(),
     )
-    return {"user": updated}
+    assert updated is not None
+    return _auth_response({"user": _auth_user(updated)})
 
 
 @app.post("/api/auth/password")
 def api_auth_password(
     req: PasswordChangeReq,
+    request: Request,
     current_user: dict[str, Any] = Depends(auth.require_user),
-) -> dict[str, Any]:
-    row = db.get_user_auth_row(current_user["username"])
-    if row is None or not auth.verify_password(req.current_password, row["password_hash"]):
-        raise HTTPException(status_code=400, detail="当前密码不正确")
-    if len(req.new_password) < 6:
-        raise HTTPException(status_code=400, detail="新密码长度至少 6 位")
-    db.update_user_password(int(current_user["user_id"]), auth.hash_password(req.new_password))
-    return {"ok": True}
+) -> JSONResponse:
+    credential = auth.require_credential(request)
+    new_password = _checked_new_password(req.new_password)
+    credentials_version, reservation = _recheck_password(request, current_user, req.current_password)
+    db.update_user_password(credential, credentials_version, auth.hash_password(new_password), reservation)
+    response = _auth_response({"ok": True})
+    if credential.kind == "cookie":
+        _clear_session_cookie(response, request)
+    return response
+
+
+@app.post("/api/auth/token/reveal")
+def api_auth_reveal_token(
+    req: TokenPasswordReq,
+    request: Request,
+    current_user: dict[str, Any] = Depends(auth.require_user),
+) -> JSONResponse:
+    credential = auth.require_credential(request)
+    if credential.kind != "cookie":
+        raise HTTPException(status_code=403, detail="请通过网页会话验证密码")
+    credentials_version, reservation = _recheck_password(request, current_user, req.password)
+    return _auth_response({"api_token": db.reveal_user_api_token(credential, credentials_version, reservation)})
 
 
 @app.post("/api/auth/token/rotate")
-def api_auth_rotate_token(current_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
-    new_tok = auth.generate_api_token()
-    updated = db.rotate_user_api_token(int(current_user["user_id"]), new_tok)
-    return {"api_token": new_tok, "user": updated}
+def api_auth_rotate_token(
+    request: Request,
+    req: TokenPasswordReq | None = None,
+    current_user: dict[str, Any] = Depends(auth.require_user),
+) -> JSONResponse:
+    credential = auth.require_credential(request)
+    credentials_version = None
+    reservation = None
+    if credential.kind != "api":
+        if req is None:
+            raise HTTPException(status_code=400, detail="轮换令牌需要验证当前密码")
+        credentials_version, reservation = _recheck_password(request, current_user, req.password)
+    token = auth.generate_api_token()
+    updated = db.rotate_user_api_token(
+        credential, token, credentials_version=credentials_version, reservation=reservation,
+    )
+    assert updated is not None
+    return _auth_response({"api_token": token, "user": _auth_user(updated)})
 
 
 @app.get("/api/users")
-def api_list_users(_admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
-    return {"users": db.list_users()}
+def api_list_users(_admin: dict[str, Any] = Depends(auth.require_admin)) -> JSONResponse:
+    return _auth_response({"users": db.list_users()})
 
 
 @app.post("/api/users")
 def api_admin_create_user(
     req: AdminCreateUserReq,
+    request: Request,
     _admin: dict[str, Any] = Depends(auth.require_admin),
-) -> dict[str, Any]:
+) -> JSONResponse:
     username = req.username.strip()
-    if not auth.USERNAME_RE.match(username):
+    if not auth.USERNAME_RE.fullmatch(username):
         raise HTTPException(status_code=400, detail="用户名需为 2-32 位字母、数字、下划线或点/短横线")
-    if len(req.password) < 6:
-        raise HTTPException(status_code=400, detail="密码长度至少 6 位")
     role = req.role.strip().lower()
     if role not in ("admin", "user"):
-        raise HTTPException(status_code=400, detail="role must be 'admin' or 'user'")
+        raise HTTPException(status_code=400, detail="角色必须是 admin 或 user")
     try:
         created = db.create_user(
             username=username,
             display_name=req.display_name.strip() or username,
-            password_hash=auth.hash_password(req.password),
+            password_hash=auth.hash_password(_checked_new_password(req.password)),
             role=role,
-            api_token=auth.generate_api_token(),
             default_operator_host=req.default_operator_host.strip(),
+            actor=auth.require_credential(request),
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail=f"用户名 '{username}' 已存在") from exc
-    created.pop("api_token", None)
-    return {"user": created}
+    except db.UsernameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _auth_response({"user": created})
 
 
 @app.patch("/api/users/{user_id}")
 def api_admin_update_user(
     user_id: int,
     req: AdminUpdateUserReq,
+    request: Request,
     admin_user: dict[str, Any] = Depends(auth.require_admin),
-) -> dict[str, Any]:
-    if int(admin_user["user_id"]) == user_id:
-        if req.is_active is False:
-            raise HTTPException(status_code=400, detail="不能停用当前登录的管理员账号")
-        if req.role is not None and req.role.strip().lower() != "admin":
-            raise HTTPException(status_code=400, detail="不能降级当前登录的管理员账号")
-
+) -> JSONResponse:
     role_val: str | None = None
     if req.role is not None:
         role_val = req.role.strip().lower()
         if role_val not in ("admin", "user"):
-            raise HTTPException(status_code=400, detail="role must be 'admin' or 'user'")
+            raise HTTPException(status_code=400, detail="角色必须是 admin 或 user")
 
     new_pw_hash: str | None = None
-    if req.new_password is not None and req.new_password != "":
-        if len(req.new_password) < 6:
-            raise HTTPException(status_code=400, detail="新密码长度至少 6 位")
-        new_pw_hash = auth.hash_password(req.new_password)
+    if req.new_password is not None and req.new_password.get_secret_value():
+        new_pw_hash = auth.hash_password(_checked_new_password(req.new_password))
 
-    updated = db.admin_update_user(
-        user_id,
-        role=role_val,
-        is_active=req.is_active,
-        display_name=req.display_name.strip() if req.display_name is not None else None,
-        new_password_hash=new_pw_hash,
-        rotated_token_on_disable=auth.generate_api_token() if req.is_active is False else None,
-    )
+    credential = auth.require_credential(request)
+    try:
+        updated = db.admin_update_user(
+            user_id,
+            actor=credential,
+            role=role_val,
+            is_active=req.is_active,
+            display_name=req.display_name.strip() if req.display_name is not None else None,
+            new_password_hash=new_pw_hash,
+        )
+    except db.AdministratorConflict as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
-    return {"user": updated}
+    response = _auth_response({"user": updated})
+    if new_pw_hash is not None and user_id == admin_user["user_id"] and credential.kind == "cookie":
+        _clear_session_cookie(response, request)
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -478,18 +698,36 @@ def api_overview(
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
     lan_ips = get_lan_ips()
-    primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
-    workers = db.list_workers()
+    workers = _visible_workers(_user)
+    url = _infer_master_url(request)
     return {
         "master_hostname": socket.gethostname(),
         "scheduler_protocol": 2,
         "lan_ips": lan_ips,
-        "recommended_url": f"http://{primary_ip}:{PORT}",
-        "request_base_url": _infer_master_url(request),
-        "demo_root": str(DEMO_ROOT),
+        "recommended_url": url,
+        "request_base_url": url,
+        "demo_root": str(projects.personal_directory(_user)),
         "workers": workers,
         "overview": db.get_cluster_overview(workers),
     }
+
+
+def _visible_workers(user: dict[str, Any]) -> list[dict[str, Any]]:
+    workers = db.list_workers()
+    allowed = worker_auth.configured_worker_ids()
+    minimum_protocol = 1 if worker_auth.allow_legacy_protocol() else 2
+    for worker in workers:
+        if worker["worker_id"] not in allowed or worker["protocol"] < minimum_protocol:
+            worker["status"] = "OFFLINE"
+    if user["role"] != "admin":
+        for worker in workers:
+            worker.pop("scratch_root", None)
+            worker.pop("last_cleanup_path", None)
+            worker["solvers"] = {
+                name: {key: info[key] for key in ("installed", "version", "mock_supported") if key in info}
+                for name, info in worker["solvers"].items() if isinstance(info, dict)
+            }
+    return workers
 
 
 @app.get("/api/fs/browse")
@@ -499,11 +737,17 @@ def api_fs_browse(
 ) -> dict[str, Any]:
     """Browse directories on the operator server to pick simulation project paths."""
     raw = path.strip()
+    root = None
+    if _user["role"] != "admin":
+        try:
+            root = projects.personal_directory(_user, create=True)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(403, "个人工程目录不可用，请联系管理员") from exc
+        raw = raw or str(root)
     if not raw:
         # Return quick shortcuts + Windows drive roots
         shortcuts = [
             {"name": "Demo 仿真测试库 (demo_projects)", "path": str(DEMO_ROOT)},
-            {"name": "工作区根目录 (jobqueue)", "path": str(DEMO_ROOT.parent)},
             {"name": "用户主目录 (Home)", "path": str(Path.home())},
         ]
         drives: list[dict[str, str]] = []
@@ -523,28 +767,30 @@ def api_fs_browse(
         }
 
     try:
-        resolved = storage.validate_operator_path(raw, allow_create=False)
-    except Exception as exc:
+        resolved = projects.authorize(_user, raw, browse=True)
+    except PermissionError as exc:
+        raise HTTPException(403, "无权访问该目录") from exc
+    except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     dirs: list[dict[str, str]] = []
     files: list[dict[str, Any]] = []
     try:
-        for entry in sorted(resolved.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
             if entry.name.startswith("."):
                 continue
-            if entry.is_dir():
+            try:
+                info = storage.stat_without_links(entry)
+            except (ValueError, OSError):
+                continue
+            if stat.S_ISDIR(info.st_mode):
                 dirs.append({"name": entry.name, "path": str(entry)})
-            elif entry.is_file():
-                try:
-                    size = entry.stat().st_size
-                except OSError:
-                    size = 0
-                files.append({"name": entry.name, "size": size})
+            elif stat.S_ISREG(info.st_mode):
+                files.append({"name": entry.name, "size": info.st_size})
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=f"Permission denied: {resolved}") from exc
 
-    parent = str(resolved.parent) if resolved.parent != resolved else ""
+    parent = str(resolved.parent) if resolved.parent != resolved and resolved != root else ""
     return {
         "current_path": str(resolved),
         "parent_path": parent,
@@ -560,7 +806,10 @@ def api_fs_browse(
 
 
 @app.post("/api/workers/register")
-def api_worker_register(req: WorkerRegisterReq, request: Request) -> dict[str, Any]:
+def api_worker_register(req: WorkerRegisterReq, request: Request,
+                        authenticated_id: worker_auth.WorkerId) -> dict[str, Any]:
+    worker_auth.require_matching_worker(authenticated_id, req.worker_id)
+    worker_auth.require_protocol(req.protocol)
     payload = req.model_dump()
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
@@ -569,11 +818,18 @@ def api_worker_register(req: WorkerRegisterReq, request: Request) -> dict[str, A
 
 
 @app.post("/api/workers/{worker_id}/heartbeat")
-def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Request) -> dict[str, Any]:
+def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Request,
+                         authenticated_id: worker_auth.WorkerId) -> dict[str, Any]:
+    worker_auth.require_matching_worker(authenticated_id, worker_id)
+    execution_id = worker_auth.execution_header(request)
+    allow_legacy = worker_auth.allow_legacy_protocol()
+    if (execution_id and req.job_id is None) or (req.job_id is not None and not execution_id and not allow_legacy):
+        raise db.DispatchConflict("An execution heartbeat requires job_id and X-JobQueue-Execution-ID")
     payload = req.model_dump(exclude_unset=True)
+    payload["execution_id"] = execution_id
     if not payload.get("ip_address") and request.client:
         payload["ip_address"] = request.client.host
-    result = db.update_worker_heartbeat(worker_id, payload)
+    result = db.update_worker_heartbeat(authenticated_id, payload, minimum_protocol=1 if allow_legacy else 2)
     if result is None:
         raise HTTPException(status_code=404, detail="Worker not registered; please re-register")
     worker, cancel_requested = result
@@ -581,9 +837,18 @@ def api_worker_heartbeat(worker_id: str, req: WorkerHeartbeatReq, request: Reque
 
 
 @app.post("/api/workers/{worker_id}/lease")
-def api_worker_lease(worker_id: str, req: LeaseReq | None = None) -> dict[str, Any]:
+def api_worker_lease(worker_id: str, authenticated_id: worker_auth.WorkerId,
+                     req: LeaseReq | None = None) -> dict[str, Any]:
+    worker_auth.require_matching_worker(authenticated_id, worker_id)
+    protocol = req.protocol if req else 1
+    worker_auth.require_protocol(protocol)
     try:
-        job = db.lease_job_for_worker(worker_id, req.protocol if req else 1)
+        job = db.lease_job_for_worker(
+            authenticated_id, protocol,
+            allowed_ids=worker_auth.configured_worker_ids(),
+            minimum_protocol=1 if worker_auth.allow_legacy_protocol() else 2,
+            allow_custom=os.environ.get("JOBQUEUE_ALLOW_CUSTOM") == "1",
+        )
     except db.RegistrationRequired as exc:
         raise HTTPException(404, "Worker must re-register with this Master") from exc
     return {"job": job}
@@ -591,7 +856,7 @@ def api_worker_lease(worker_id: str, req: LeaseReq | None = None) -> dict[str, A
 
 @app.get("/api/workers")
 def api_list_workers(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
-    return {"workers": db.list_workers()}
+    return {"workers": _visible_workers(_user)}
 
 
 @app.post("/api/workers/{worker_id}/drain")
@@ -635,17 +900,25 @@ def api_submit_path(
     solver_mode = req.solver_mode.lower().strip()
     return_mode = req.return_mode.lower().strip()
     _validate_job_params(solver, queue, solver_mode, return_mode)
+    _check_solver_access(current_user, solver, solver_mode)
     _validate_resources(solver, solver_mode, req.req_cores, req.req_ram_gb, req.target_host,
                         req.preferred_host, req.solver_version, req.extra_args)
 
     try:
-        proj_dir = storage.validate_operator_path(req.operator_dir, allow_create=False)
-    except Exception as exc:
+        proj_dir = projects.authorize(current_user, req.operator_dir)
+    except PermissionError as exc:
+        raise HTTPException(403, "未获该工程目录的访问权限") from exc
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     entry_rel = req.entry_file.strip()
     if not entry_rel:
         raise HTTPException(status_code=400, detail="entry_file is required")
+    if solver != "custom":
+        try:
+            entry_rel = storage.normalize_relative_path(entry_rel)
+        except ValueError as exc:
+            raise HTTPException(400, "无效的工程入口路径") from exc
     entry_path = (proj_dir / entry_rel).resolve()
     if not entry_path.is_relative_to(proj_dir):
         raise HTTPException(status_code=400, detail="entry_file escapes project directory")
@@ -661,6 +934,7 @@ def api_submit_path(
         operator_host=op_host,
         operator_dir=str(proj_dir),
         submit_mode="server_path",
+        writeback_user_id=current_user["user_id"],
         queue=queue,
         solver=solver,
         solver_mode=solver_mode,
@@ -678,9 +952,10 @@ def api_submit_path(
     input_zip = _job_staging_dir(jid) / "input.zip"
     try:
         manifest = storage.pack_directory_to_zip(proj_dir, input_zip)
-        db.set_job_input_package(jid, str(input_zip), manifest)
+        _accept_input(jid, input_zip, manifest)
     except Exception as exc:
         db.fail_input_package(jid, str(exc))
+        input_zip.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"工程打包失败，{exc}") from exc
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
@@ -694,7 +969,13 @@ def api_demo_create_and_submit(
     if solver not in ("ansys", "sigrity", "ads", "hspice"):
         raise HTTPException(status_code=400, detail="Demo solver must be one of: ansys, sigrity, ads, hspice")
 
-    proj_dir, entry_file, extra_args, job_name = demo_templates.create_demo_project(solver, current_user["username"])
+    try:
+        workspace = projects.personal_directory(current_user, create=True)
+        proj_dir, entry_file, extra_args, job_name = demo_templates.create_demo_project(
+            solver, workspace.name, root=workspace.parent,
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "无法创建演示工程，请检查个人工程目录") from exc
     sub_req = SubmitPathReq(
         job_name=job_name,
         submit_user=current_user["username"],
@@ -713,6 +994,16 @@ def api_demo_create_and_submit(
         return_mode="outputs_only",
     )
     return api_submit_path(sub_req, current_user)
+
+
+def _save_upload(archive: UploadFile, target: Path) -> None:
+    if archive.size is not None and archive.size > storage.MAX_ARCHIVE_BYTES:
+        raise ValueError("ZIP 超过大小限制")
+    with target.open("wb") as stream:
+        while chunk := archive.file.read(1024 * 1024):
+            if stream.tell() + len(chunk) > storage.MAX_ARCHIVE_BYTES:
+                raise ValueError("ZIP 超过大小限制")
+            stream.write(chunk)
 
 
 @app.post("/api/jobs/submit_upload")
@@ -744,15 +1035,26 @@ async def api_submit_upload(
     mode_l = solver_mode.lower().strip()
     ret_l = return_mode.lower().strip()
     _validate_job_params(solver_l, queue_l, mode_l, ret_l)
+    _check_solver_access(current_user, solver_l, mode_l)
+    upload_mode = submit_mode.strip() or "upload"
+    if upload_mode not in {"upload", "web_upload", "cli_upload"}:
+        raise HTTPException(400, "上传任务不能指定主控目录写回")
     _validate_resources(solver_l, mode_l, req_cores, req_ram_gb, target_host,
                         preferred_host, solver_version, extra_args)
 
-    if archive is None and not files:
+    if not (archive or files) or (archive and files):
         raise HTTPException(status_code=400, detail="Provide either archive (.zip) or uploaded project files.")
+    if sum(f.size or 0 for f in files) > storage.MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+        raise HTTPException(413, "上传文件总大小超过限制")
 
     entry_norm = entry_file.strip().replace("\\", "/")
     if not entry_norm:
         raise HTTPException(status_code=400, detail="entry_file is required")
+    if solver_l != "custom":
+        try:
+            entry_norm = storage.normalize_relative_path(entry_norm)
+        except ValueError as exc:
+            raise HTTPException(400, "无效的工程入口路径") from exc
 
     effective_name = job_name.strip() or f"{solver_l}_{Path(entry_norm).stem}"
     job = db.create_job(
@@ -760,7 +1062,7 @@ async def api_submit_upload(
         submit_user=current_user["username"],
         operator_host=operator_host.strip() or current_user.get("default_operator_host") or "remote-operator",
         operator_dir=operator_dir.strip(),
-        submit_mode=submit_mode.strip() or "upload",
+        submit_mode=upload_mode,
         queue=queue_l,
         solver=solver_l,
         solver_mode=mode_l,
@@ -778,33 +1080,30 @@ async def api_submit_upload(
     staging = _job_staging_dir(jid)
     input_zip = staging / "input.zip"
 
+    raw_zip = staging / "_raw_upload.zip"
     try:
         if archive is not None:
-            raw_zip = staging / "_raw_upload.zip"
-            with raw_zip.open("wb") as f:
-                while True:
-                    chunk = await archive.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+            await asyncio.to_thread(_save_upload, archive, raw_zip)
             # Keep the event loop available for other jobs' heartbeats during compression.
             manifest = await asyncio.to_thread(storage.sanitize_uploaded_zip_and_manifest, raw_zip, input_zip)
-            raw_zip.unlink(missing_ok=True)
         else:
-            try:
-                rel_list = json.loads(relative_paths)
-            except json.JSONDecodeError:
-                rel_list = []
-            items: list[tuple[str, bytes]] = []
+            rel_list = json.loads(relative_paths)
+            if not isinstance(rel_list, list) or (rel_list and len(rel_list) != len(files)):
+                raise ValueError("上传文件与路径清单不一致")
+            items = []
             for idx, up in enumerate(files):
                 rel = rel_list[idx] if idx < len(rel_list) and rel_list[idx] else (up.filename or f"file_{idx}")
-                data = await up.read()
-                items.append((str(rel), data))
+                if not isinstance(rel, str):
+                    raise ValueError("无效的工程文件路径")
+                items.append((rel, up.file))
             manifest = await asyncio.to_thread(storage.pack_uploaded_files_to_zip, items, input_zip)
-        db.set_job_input_package(jid, str(input_zip), manifest)
+        _accept_input(jid, input_zip, manifest)
     except Exception as exc:
         db.fail_input_package(jid, str(exc))
+        input_zip.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Upload packaging failed: {exc}") from exc
+    finally:
+        raw_zip.unlink(missing_ok=True)
 
     return {"job": db.get_job(jid), "input_file_count": len(manifest)}
 
@@ -821,10 +1120,16 @@ def api_list_jobs(
     solver: str | None = None,
     limit: int = 100,
     job_name: str | None = None,
+    summary: bool = False,
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    return {"jobs": db.list_jobs(submit_user=submit_user, status=status, solver=solver, limit=limit,
-                                 job_name=job_name)}
+    if _user["role"] != "admin":
+        if submit_user and submit_user != _user["username"]:
+            return {"jobs": []}
+        submit_user = _user["username"]
+    jobs = db.list_jobs(submit_user=submit_user, status=status, solver=solver, limit=limit,
+                        job_name=job_name, summary=summary)
+    return {"jobs": jobs}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -832,9 +1137,7 @@ def api_job_detail(
     job_id: int,
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = _readable_job(job_id, _user)
     events = db.get_job_events(job_id)
     return {"job": job, "events": events}
 
@@ -844,19 +1147,19 @@ def api_cancel_job(
     job_id: int,
     current_user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    existing = db.get_job(job_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    _assert_job_owner_or_admin(existing, current_user)
+    _readable_job(job_id, current_user)
     job = db.cancel_job(job_id)
+    if job:
+        _purge_terminal_input(job)
     if job and "STAGE_OUT" in (job["status"], job["reconcile_from"]):
         raise HTTPException(status_code=409, detail="求解已结束，正在写回结果，无法再终止")
     return {"job": job}
 
 
 @app.get("/api/jobs/{job_id}/input.zip")
-def api_download_input_zip(job_id: int, execution_id: str = "") -> FileResponse:
-    path = db.input_for_execution(job_id, execution_id)
+def api_download_input_zip(job_id: int, worker_id: worker_auth.WorkerId,
+                           execution_id: worker_auth.ExecutionId) -> FileResponse:
+    path = db.input_for_execution(job_id, execution_id, worker_id=worker_id)
     if path is None:
         raise HTTPException(status_code=404, detail="Job not found")
     p = Path(path)
@@ -866,19 +1169,28 @@ def api_download_input_zip(job_id: int, execution_id: str = "") -> FileResponse:
 
 
 @app.post("/api/jobs/{job_id}/started")
-def api_job_started(job_id: int, req: JobStartedReq, execution_id: str = "") -> dict[str, Any]:
-    job = db.mark_job_started(job_id, req.worker_id, execution_id)
+def api_job_started(job_id: int, req: JobStartedReq, worker_id: worker_auth.WorkerId,
+                    execution_id: worker_auth.ExecutionId) -> dict[str, Any]:
+    worker_auth.require_matching_worker(worker_id, req.worker_id)
+    try:
+        job = db.mark_job_started(job_id, worker_id, execution_id,
+                                  allow_custom=os.environ.get("JOBQUEUE_ALLOW_CUSTOM") == "1")
+    except db.CustomCommandsDisabled as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return {"job": job}
 
 
 @app.post("/api/jobs/{job_id}/release")
-def api_job_release(job_id: int, req: ReleaseReq, execution_id: str) -> dict[str, Any]:
-    job = db.release_before_start(job_id, execution_id, req.worker_id, req.reason,
+def api_job_release(job_id: int, req: ReleaseReq, worker_id: worker_auth.WorkerId,
+                    execution_id: worker_auth.ExecutionId) -> dict[str, Any]:
+    worker_auth.require_matching_worker(worker_id, req.worker_id)
+    job = db.release_before_start(job_id, execution_id, worker_id, req.reason,
                                   req.free_ram_gb, req.scratch_free_gb)
     if job is None:
         raise HTTPException(404, "Job not found")
+    _purge_terminal_input(job)
     return {"job": job}
 
 
@@ -890,12 +1202,14 @@ def api_job_resolve(job_id: int, req: ResolveReq,
     job = db.resolve_execution(job_id, req.action, req.reconcile_at, admin["username"])
     if job is None:
         raise HTTPException(404, "Job not found")
+    _purge_terminal_input(job)
     return {"job": job}
 
 
 @app.post("/api/jobs/{job_id}/logs")
-def api_append_logs(job_id: int, req: JobLogBatchReq, execution_id: str = "") -> dict[str, Any]:
-    res = db.append_job_logs(job_id, req.lines, execution_id)
+def api_append_logs(job_id: int, req: JobLogBatchReq, worker_id: worker_auth.WorkerId,
+                    execution_id: worker_auth.ExecutionId) -> dict[str, Any]:
+    res = db.append_job_logs(job_id, req.lines, execution_id, worker_id=worker_id)
     if res is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return res
@@ -908,9 +1222,7 @@ def api_get_logs(
     limit: int = 1000,
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = _readable_job(job_id, _user)
     logs = db.get_job_logs(job_id, after_id=after_id, limit=limit)
     return {
         "job_id": job_id,
@@ -922,14 +1234,16 @@ def api_get_logs(
 
 
 @app.post("/api/jobs/{job_id}/result")
-async def api_upload_result(job_id: int, archive: UploadFile = File(...), execution_id: str = "") -> dict[str, Any]:
+async def api_upload_result(job_id: int, worker_id: worker_auth.WorkerId, execution_id: worker_auth.ExecutionId,
+                            archive: UploadFile = File(...)) -> dict[str, Any]:
+    if db.input_for_execution(job_id, execution_id, worker_id=worker_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found")
     job = db.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
     if job["cancel_requested"]:
         raise HTTPException(status_code=409, detail="Job cancelled before result upload")
-    db.input_for_execution(job_id, execution_id)
     staging = _job_staging_dir(job_id)
     result_zip = staging / "result.zip"
     # Keep concurrent/stale uploads separate until the winning attempt has
@@ -937,16 +1251,14 @@ async def api_upload_result(job_id: int, archive: UploadFile = File(...), execut
     with tempfile.NamedTemporaryFile(dir=staging, suffix=".part", delete=False) as out:
         tmp_zip = Path(out.name)
     try:
-        with tmp_zip.open("wb") as f:
-            while chunk := await archive.read(1024 * 1024):
-                f.write(chunk)
         try:
+            await asyncio.to_thread(_save_upload, archive, tmp_zip)
             files_meta = await asyncio.to_thread(storage.list_zip_files, tmp_zip)
         except (zipfile.BadZipFile, ValueError, NotImplementedError) as exc:
             if via_receipt.applies(job):
                 raise HTTPException(400, via_receipt.invalid("archive", "无法读取 result.zip 文件清单")) from exc
-            raise
-        if not db.begin_result_writeback(job_id, execution_id):
+            raise HTTPException(400, "无效或超限的结果 ZIP") from exc
+        if not db.begin_result_writeback(job_id, execution_id, worker_id=worker_id):
             raise HTTPException(status_code=409, detail="Job no longer accepts results")
         tmp_zip.replace(result_zip)
     finally:
@@ -958,7 +1270,7 @@ async def api_upload_result(job_id: int, archive: UploadFile = File(...), execut
     # If submitted from a local operator server directory on the master host, write outputs back automatically!
     if job["submit_mode"] == "server_path" and job["operator_dir"]:
         try:
-            op_dir = Path(job["operator_dir"])
+            op_dir = projects.writeback_directory(job)
             extracted = await asyncio.to_thread(storage.inspect_and_extract_zip_safely, result_zip, op_dir)
             return_status = "WRITTEN_BACK"
             writeback_detail = f"Extracted {len(extracted)} files into {op_dir}"
@@ -966,19 +1278,23 @@ async def api_upload_result(job_id: int, archive: UploadFile = File(...), execut
             return_status = "WRITEBACK_FAILED"
             writeback_detail = f"Auto write-back error: {exc}"
 
-    updated = db.set_job_result_archive(job_id, str(result_zip), files_meta, return_status, writeback_detail, execution_id)
+    updated = db.set_job_result_archive(
+        job_id, str(result_zip), files_meta, return_status, writeback_detail, execution_id, worker_id=worker_id,
+    )
     return {"job": updated, "returned_files": files_meta}
 
 
 @app.post("/api/jobs/{job_id}/complete")
-def api_complete_job(job_id: int, req: JobCompleteReq, execution_id: str = "") -> dict[str, Any]:
+def api_complete_job(job_id: int, req: JobCompleteReq, worker_id: worker_auth.WorkerId,
+                     execution_id: worker_auth.ExecutionId) -> dict[str, Any]:
+    worker_auth.require_matching_worker(worker_id, req.worker_id)
     status_upper = req.status.upper().strip()
     if status_upper not in ("SUCCEEDED", "FAILED", "CANCELLED"):
         raise HTTPException(status_code=400, detail="status must be SUCCEEDED, FAILED, or CANCELLED")
 
     job = db.complete_job(
         job_id,
-        worker_id=req.worker_id,
+        worker_id=worker_id,
         final_status=status_upper,
         exit_code=req.exit_code,
         integer_exit_code=req._integer_exit_code,
@@ -991,9 +1307,7 @@ def api_complete_job(job_id: int, req: JobCompleteReq, execution_id: str = "") -
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    # Purge staged input.zip once job is terminal to conserve master disk too
-    if job["input_zip_path"]:
-        Path(job["input_zip_path"]).unlink(missing_ok=True)
+    _purge_terminal_input(job)
     return {"job": job}
 
 
@@ -1002,12 +1316,9 @@ def api_download_result_zip(
     job_id: int,
     current_user: dict[str, Any] = Depends(auth.require_user),
 ) -> FileResponse:
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    _assert_job_owner_or_admin(job, current_user)
+    job = _readable_job(job_id, current_user)
     p = Path(job["result_zip_path"])
-    if not p.exists():
+    if not p.is_file():
         raise HTTPException(status_code=404, detail="Result archive not available")
     return FileResponse(str(p), media_type="application/zip", filename=f"job_{job_id}_result.zip")
 
@@ -1018,18 +1329,15 @@ def api_preview_result_file(
     file_path: str,
     current_user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    _assert_job_owner_or_admin(job, current_user)
+    job = _readable_job(job_id, current_user)
     p = Path(job["result_zip_path"])
-    if not p.exists():
+    if not p.is_file():
         raise HTTPException(status_code=404, detail="Result archive not available")
     try:
         return storage.read_zip_text_preview(p, file_path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (ValueError, zipfile.BadZipFile, NotImplementedError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -1039,12 +1347,19 @@ def api_ack_return(
     req: JobAckReturnReq,
     current_user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
-    job = db.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    _assert_job_owner_or_admin(job, current_user)
-    if req.purge_staging and job["result_zip_path"]:
-        Path(job["result_zip_path"]).unlink(missing_ok=True)
+    job = _readable_job(job_id, current_user)
+    if job["status"] not in db.TERMINAL_STATUSES:
+        raise HTTPException(409, "作业尚未结束，暂不能确认收件")
+    if not job["result_zip_path"]:
+        raise HTTPException(404, "结果包不可用")
+    if req.purge_staging:
+        path = STAGING_DIR / str(job_id) / "result.zip"
+        if Path(job["result_zip_path"]) != path:
+            raise HTTPException(409, "旧结果路径不在当前暂存区，无法自动清理")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise HTTPException(409, "结果包正在使用或无法清理，请稍后再试") from exc
     updated = db.acknowledge_job_return(job_id, return_status=req.return_status, purged_staging=req.purge_staging)
     return {"job": updated}
 
@@ -1068,12 +1383,7 @@ def api_worker_kit(request: Request) -> Response:
 @app.get("/api/bootstrap/cli_kit.zip")
 def api_cli_kit(request: Request) -> Response:
     master_url = _infer_master_url(request)
-    user = auth.get_optional_user(request)
-    data = bootstrap.build_cli_kit_zip(
-        master_url,
-        api_token=(user.get("api_token", "") if user else ""),
-        username=(user.get("username", "") if user else ""),
-    )
+    data = bootstrap.build_cli_kit_zip(master_url)
     return Response(
         content=data,
         media_type="application/zip",
@@ -1084,7 +1394,10 @@ def api_cli_kit(request: Request) -> Response:
 @app.get("/api/bootstrap/install_worker.ps1")
 def api_install_worker_ps1(request: Request) -> PlainTextResponse:
     master_url = _infer_master_url(request)
-    script = bootstrap.build_install_worker_ps1(master_url)
+    try:
+        script = bootstrap.build_install_worker_ps1(master_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return PlainTextResponse(content=script, media_type="text/plain; charset=utf-8")
 
 
