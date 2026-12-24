@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import uuid
@@ -180,6 +181,43 @@ def test_solver_receives_requested_resources(master, tmp_path, monkeypatch, core
     assert master.metrics[0]["total_ram_gb"] == 95.56
 
 
+def test_real_solver_keeps_running_after_an_hour_on_legacy_lease(master, tmp_path, monkeypatch):
+    master.job.update(timeout_sec=3600)
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 1.0
+    monkeypatch.setattr(worker, "time", clock)
+    launch = subprocess.Popen
+
+    def simulate(args, **kwargs):
+        # Advance only the Worker's clock after launch. Subprocess and thread
+        # waits still use real time, with no licensed solver in the test.
+        proc = launch([sys.executable, "-c", "import time; time.sleep(0.6)"], **kwargs)
+        clock.monotonic.return_value += 7200
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", simulate)
+    master.run(tmp_path)
+    assert master.payload["complete"]["status"] == "SUCCEEDED"
+    assert master.payload["complete"]["exit_code"] == 0
+
+
+@pytest.mark.parametrize("old_timeout", [0, 3600])
+def test_elapsed_time_cannot_cancel_mock_execution(master, tmp_path, monkeypatch, old_timeout):
+    master.job.update(solver_mode="mock", timeout_sec=old_timeout)
+    clock = Mock(wraps=worker.time)
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(worker, "time", clock)
+
+    def simulate(*, check_cancelled, **kwargs):
+        clock.monotonic.return_value = 48 * 3600
+        assert not check_cancelled()
+        return 0
+
+    monkeypatch.setattr(worker, "_run_prototype_mock_solver", simulate)
+    master.run(tmp_path)
+    assert master.payload["complete"]["status"] == "SUCCEEDED"
+
+
 @pytest.mark.parametrize("resource", ["memory", "missing", "disk", "cores"])
 def test_resource_loss_during_staging_releases_without_launch(master, tmp_path, monkeypatch, resource):
     if resource in {"memory", "missing"}:
@@ -290,7 +328,6 @@ def test_streaming_multipart_content_length(tmp_path, monkeypatch):
     ("network", "SUCCEEDED", 2),
     ("published", "SUCCEEDED", 1),
     ("pending", "SUCCEEDED", 1),
-    ("timeout", "FAILED", 1),
     ("denied", "FAILED", 1),
     ("cancelled", "CANCELLED", 1),
     ("superseded", None, 1),
@@ -299,8 +336,11 @@ def test_result_delivery_respects_publication_state(master, tmp_path, monkeypatc
     master.job["solver_mode"] = "mock"
     solver = Mock(return_value=0)
     monkeypatch.setattr(worker, "_run_prototype_mock_solver", solver)
-    if condition == "timeout":
-        monkeypatch.setattr(worker, "_PUBLICATION_WAIT_SEC", 0)
+    if condition == "pending":
+        # The Master can legitimately spend more than ten minutes writing results.
+        clock = Mock(wraps=worker.time)
+        clock.monotonic.side_effect = iter(range(0, 10**9, 3600)).__next__
+        monkeypatch.setattr(worker, "time", clock)
     sent = []
     probes = []
     original = master.json_request
@@ -325,7 +365,7 @@ def test_result_delivery_respects_publication_state(master, tmp_path, monkeypatc
         assert sent[0][0].is_file()
         if condition == "superseded":
             raise urllib.error.HTTPError(path, 409, path, {}, None)
-        if (condition == "pending" and len(probes) == 1) or condition == "timeout":
+        if condition == "pending" and len(probes) == 1:
             return {"status": "STAGE_OUT", "result_published": False}
         if condition in {"pending", "published"}:
             return {"status": "STAGE_OUT", "result_published": True}

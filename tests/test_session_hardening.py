@@ -224,26 +224,44 @@ def test_browser_cookie_context_and_origin(make_client, monkeypatch):
     assert "Secure" in forced.headers["set-cookie"]
 
 
-def test_idle_timeout_ignores_polling_and_enforces_absolute_expiry(make_client):
+def test_login_has_no_idle_or_absolute_timeout_even_after_restart(make_client):
     client = make_client()
-    context = login(client).raise_for_status().json()["session_context"]
+    response = login(client).raise_for_status()
+    cookie = response.headers["set-cookie"].lower()
+    assert "max-age=" not in cookie and "expires=" not in cookie
+    assert "httponly" in cookie and "samesite=lax" in cookie
+    context = response.json()["session_context"]
     token_hash = auth.hash_session_token(client.cookies.get(auth.SESSION_COOKIE_NAME))
-    last_seen = time.time() - auth.SESSION_TOUCH_INTERVAL_SEC - 10
+    last_seen = time.time() - 365 * 86400
     headers = {auth.SESSION_CONTEXT_HEADER: context}
 
     with db.get_conn() as conn:
-        conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", (last_seen, token_hash))
+        conn.execute("UPDATE sessions SET created_at=?, last_seen_at=? WHERE token_hash=?",
+                     (last_seen, last_seen, token_hash))
+        db.init_db()
+        login(make_client()).raise_for_status()
         assert client.get("/api/auth/me", headers=headers).status_code == 200
-        assert conn.execute("SELECT last_seen_at FROM sessions").fetchone()[0] == last_seen
+        assert conn.execute("SELECT last_seen_at FROM sessions WHERE token_hash=?", (token_hash,)).fetchone()[0] == last_seen
 
         activity = {**headers, auth.SESSION_ACTIVITY_HEADER: "1"}
         assert client.get("/api/auth/me", headers=activity).status_code == 200
-        assert conn.execute("SELECT last_seen_at FROM sessions").fetchone()[0] > last_seen
+        assert conn.execute("SELECT last_seen_at FROM sessions WHERE token_hash=?", (token_hash,)).fetchone()[0] > last_seen
+    client.post("/api/auth/logout", headers=headers).raise_for_status()
+    assert client.get("/api/auth/me").status_code == 401
 
-        conn.execute("UPDATE sessions SET last_seen_at = ?", (time.time() - auth.SESSION_IDLE_SEC - 5,))
-        assert client.get("/api/auth/me", headers=activity).status_code == 401
-        conn.execute("UPDATE sessions SET last_seen_at = ?, expires_at = ?", (time.time(), time.time() - 5))
-        assert client.get("/api/auth/me", headers=activity).status_code == 401
+
+def test_upgrade_keeps_active_sessions_without_reviving_expired_logins(make_client):
+    live, expired, idle = make_client(), make_client(), make_client()
+    now = time.time()
+    with db.get_conn() as conn:
+        for client, expiry, last_seen in ((live, now + 3600, now), (expired, now - 5, now), (idle, now + 3600, now - 3600)):
+            login(client).raise_for_status()
+            key = auth.hash_session_token(client.cookies.get(auth.SESSION_COOKIE_NAME))
+            conn.execute("UPDATE sessions SET expires_at=?, last_seen_at=? WHERE token_hash=?", (expiry, last_seen, key))
+    db.init_db()
+    assert live.get("/api/auth/me").status_code == 200
+    assert expired.get("/api/auth/me").status_code == 401
+    assert idle.get("/api/auth/me").status_code == 401
 
 
 def test_bearer_logout_revokes_the_selected_session_only(make_client):

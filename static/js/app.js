@@ -616,7 +616,7 @@
           : !isOffline && needsCancelUpdate(w)
           ? '<div class="host-warn">求解器没有输出时，旧版 Worker 可能无法响应 bkill。节点空闲后，请使用下方新版 Worker 套件。</div>'
           : !isOffline && !Object.keys(w.scratch_roots || {}).length
-          ? '<div class="host-warn">此节点未上报工作目录，空闲后升级到 Worker v2.8 即可在提交时选盘。</div>'
+          ? '<div class="host-warn">此节点未上报工作目录，空闲后升级到 Worker v2.9 即可在提交时选盘。</div>'
           : "";
 
         const adminBtns = isAdmin

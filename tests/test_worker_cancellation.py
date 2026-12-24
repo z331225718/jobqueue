@@ -36,9 +36,9 @@ def test_cancel_on_dispatch_skips_download_and_solver(tmp_path):
     (True, False),
     pytest.param(True, True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows PID tree fallback")),
 ])
-def test_silent_aedt_timeout_and_cancel_are_distinct(tmp_path, monkeypatch, cancel, force_fallback):
+def test_silent_aedt_ignores_legacy_deadline_but_still_accepts_cancel(tmp_path, monkeypatch, cancel, force_fallback):
     # Use the same command path and batch log as AEDT. No solver is installed
-    # or discovered here. The fixture exits on its own if the watchdog fails.
+    # or discovered here. The normal run stays silent past the legacy limit.
     monkeypatch.setattr(worker, "system_volume", lambda _: False)
     scratch = tmp_path / "scratch"
     if force_fallback:
@@ -58,7 +58,7 @@ def test_silent_aedt_timeout_and_cancel_are_distinct(tmp_path, monkeypatch, canc
                 "import time\n"
                 "from pathlib import Path\n"
                 "Path('_aedt_batch.log').write_text('ready\\n')\n"
-                "time.sleep(12)\n"
+                f"time.sleep({12 if cancel else 2})\n"
             ))
 
     def request(method, url, payload):
@@ -76,7 +76,7 @@ def test_silent_aedt_timeout_and_cancel_are_distinct(tmp_path, monkeypatch, canc
     start = time.monotonic()
     worker.execute_job(client, "node", scratch, {"ansys": {"installed": True, "exe": str(fake)}}, {
         "job_id": 2, "solver": "ansys", "solver_mode": "real", "entry_file": "project.aedt",
-        "timeout_sec": 30 if cancel else 2,
+        "timeout_sec": 1,
     })
     assert time.monotonic() - start < 9
     method, url, payload = client.json_request.call_args.args
@@ -90,5 +90,6 @@ def test_silent_aedt_timeout_and_cancel_are_distinct(tmp_path, monkeypatch, canc
         assert payload["status"] == "CANCELLED" and payload["exit_code"] == 130
         client.upload_file.assert_not_called()
     else:
-        assert payload["status"] == "FAILED" and payload["exit_code"] == 124
+        assert payload["status"] == "SUCCEEDED" and payload["exit_code"] == 0
+        assert not any("Timeout, stopping solver" in line for line in logs)
         client.upload_file.assert_called_once()

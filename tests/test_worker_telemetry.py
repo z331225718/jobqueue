@@ -84,6 +84,7 @@ def test_worker_reports_machine_metrics_during_job(tmp_path, monkeypatch, physic
         if path.endswith("/register"):
             registration.update(payload)
         if path.endswith("/lease"):
+            assert payload["unlimited_runtime"] is True
             return {"job": {"job_id": 1, "execution_id": "current", "solver": "ansys", "entry_file": "demo.aedt"}}
         if path.endswith("/heartbeat") and not running.is_set():
             idle.append(payload)

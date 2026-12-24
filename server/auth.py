@@ -14,8 +14,6 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 
 SESSION_COOKIE_NAME = "jq_session"
-SESSION_TTL_SEC = 7 * 86400
-SESSION_IDLE_SEC = 30 * 60
 SESSION_TOUCH_INTERVAL_SEC = 30
 SESSION_CONTEXT_HEADER = "x-jq-session-context"
 SESSION_ACTIVITY_HEADER = "x-jq-session-activity"

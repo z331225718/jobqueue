@@ -58,6 +58,30 @@ def submit(api, tmp_path, **kwargs):
     return api.post("/api/jobs/submit_path", json=req)
 
 
+@pytest.mark.parametrize("current_worker", [True, False])
+def test_old_and_new_worker_leases_do_not_restore_an_hour_limit(api, tmp_path, current_worker):
+    machine(api, "node").raise_for_status()
+    job = submit(api, tmp_path, timeout_sec=3600).raise_for_status().json()["job"]
+    assert job["timeout_sec"] == 0
+    jid = job["job_id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE jobs SET timeout_sec=3600 WHERE job_id=?", (jid,))
+    db.init_db()
+    assert db.get_job(jid)["timeout_sec"] == 0
+    payload = {"protocol": 2}
+    if current_worker:
+        payload["unlimited_runtime"] = True
+    response = api.post("/api/workers/node/lease", headers=worker_headers("node"), json=payload)
+    leased = response.raise_for_status().json()["job"]
+    assert leased["job_id"] == jid
+    if current_worker:
+        assert leased["timeout_sec"] == 0
+    else:
+        # Old daemons interpret 0 as "kill immediately" and missing as "one hour".
+        assert leased["timeout_sec"] > 100 * 365 * 86400
+    assert db.get_job(jid)["timeout_sec"] == 0
+
+
 def lease(api, wid, protocol=2):
     r = api.post(f"/api/workers/{wid}/lease", headers=worker_headers(wid), json={"protocol": protocol})
     assert r.is_success, r.text
@@ -283,11 +307,11 @@ def test_web_aedt_and_optional_database_are_staged_side_by_side(api, tmp_path, l
         project.update({"板卡 A.aedb/edb.def": b"definition", "板卡 A.aedb/模型/data.bin": b"cells"})
     response = api.post("/api/jobs/submit_upload", data={
         "submit_mode": "web_upload", "solver": "ansys", "solver_mode": "mock",
-        "entry_file": entry, "relative_paths": json.dumps(list(project), ensure_ascii=False),
+        "timeout_sec": 10, "entry_file": entry, "relative_paths": json.dumps(list(project), ensure_ascii=False),
     }, files=[("files", (Path(path).name, data)) for path, data in project.items()])
     assert response.is_success, response.text
     job = response.json()["job"]
-    assert job["entry_file"] == entry
+    assert job["entry_file"] == entry and job["timeout_sec"] == 0
     with zipfile.ZipFile(tmp_path / "staging" / str(job["job_id"]) / "input.zip") as staged:
         assert {path: staged.read(path) for path in staged.namelist()} == project
 

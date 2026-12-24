@@ -72,7 +72,7 @@ const JQApi = (() => {
     // Auth & Account
     settings: () => req("/api/auth/settings", {}, { allowAnonymous: true, detached: true }),
     me: ({ context = session.context, activity = false } = {}) =>
-      req("/api/auth/me", { signal: AbortSignal.timeout?.(6000) }, {
+      req("/api/auth/me", {}, {
         allowAnonymous: true, expectedContext: context, checkIdentity: true, activity,
       }),
     login: (username, password) =>

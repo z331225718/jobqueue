@@ -47,9 +47,8 @@ from urllib.parse import urlsplit
 # Default Config & Solver Templates
 # ---------------------------------------------------------------------------
 
-WORKER_VERSION = "2.8"
+WORKER_VERSION = "2.9"
 _INSTANCE_NAME = "JobQueue.ComputeWorker.v1"
-_PUBLICATION_WAIT_SEC = 600.0
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "server_url": "http://127.0.0.1:8000",
@@ -1524,7 +1523,7 @@ def execute_job(
                 if not conflict and not _retryable_transfer(exc):
                     raise
                 emit_log("[Worker] Result delivery unconfirmed. Checking the current execution.", "stderr")
-                publication_deadline = None
+                waiting_for_publication = False
                 while True:
                     check_cancelled()
                     try:
@@ -1548,11 +1547,9 @@ def execute_job(
                             break
                         if state.get("status") != "STAGE_OUT":
                             raise RuntimeError("Unexpected state while confirming result delivery")
-                        if publication_deadline is None:
-                            publication_deadline = time.monotonic() + _PUBLICATION_WAIT_SEC
-                            emit_log("[Worker] Master is writing the result archive. Waiting up to 10 minutes.")
-                        if time.monotonic() >= publication_deadline:
-                            raise TimeoutError("Master did not confirm result publication within 10 minutes")
+                        if not waiting_for_publication:
+                            emit_log("[Worker] Master is writing the result archive. Waiting for confirmation.")
+                            waiting_for_publication = True
                     cancelled_flag.wait(delay)
                     delay = min(30.0, delay * 2)
 
@@ -1645,7 +1642,6 @@ def execute_job(
         check_cancelled()
         total_gb = _preflight(job, scratch_root, staged=True) if execution_id else None
         ram_percent = None
-        timeout_sec = int(job.get("timeout_sec", 3600))
 
         if use_real:
             entry_file = job["entry_file"]
@@ -1770,7 +1766,8 @@ def execute_job(
                 acknowledge_start()
             check_cancelled()
             emit_log(f"[Worker {socket.gethostname()}] Executing REAL solver command: {cmd_str}")
-            deadline = time.monotonic() + timeout_sec
+            # Older Masters include timeout_sec even on existing queue entries.
+            # A long or silent solve is not a reason to terminate the process.
             monitor = JobResourceMonitor(job, emit_log)
             proc = subprocess.Popen(args_or_cmd, **popen_kwargs)
             job_obj = WinJobObject()
@@ -1778,7 +1775,7 @@ def execute_job(
 
             def read_console() -> None:
                 # The reader alone owns the pipe. No blocking read or close in
-                # the thread responsible for cancellation and timeouts.
+                # the thread responsible for cancellation.
                 assert proc.stdout is not None
                 with proc.stdout as stdout:
                     for line in stdout:
@@ -1796,15 +1793,8 @@ def execute_job(
                 while proc.poll() is None:
                     check_cancelled()
                     monitor.sample()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        emit_log(f"[Worker] Timeout, stopping solver tree (PID {proc.pid})", "stderr")
-                        error_message = f"Timed out after {timeout_sec}s"
-                        exit_code = 124
-                        break
-                    cancelled_flag.wait(min(0.2, remaining))
-                if exit_code is None:
-                    exit_code = proc.returncode
+                    cancelled_flag.wait(0.2)
+                exit_code = proc.returncode
             finally:
                 if cancelled_flag.is_set():
                     emit_log(f"[Worker] Cancel received, stopping solver tree (PID {proc.pid})", "stderr")
@@ -1825,12 +1815,11 @@ def execute_job(
         else:
             if execution_id:
                 acknowledge_start()
-            deadline = time.monotonic() + timeout_sec
             exit_code = _run_prototype_mock_solver(
                 job=job,
                 work_dir=work_dir,
                 emit_log=emit_log,
-                check_cancelled=lambda: cancelled_flag.is_set() or (time.monotonic() > deadline),
+                check_cancelled=cancelled_flag.is_set,
             )
 
         flush_logs()
@@ -2098,7 +2087,9 @@ def _run_worker(args: argparse.Namespace) -> None:
             client.json_request("POST", f"/api/workers/{worker_id}/heartbeat", collect_metrics())
         while True:
             try:
-                lease_res = client.json_request("POST", f"/api/workers/{worker_id}/lease", {"protocol": 2})
+                lease_res = client.json_request(
+                    "POST", f"/api/workers/{worker_id}/lease", {"protocol": 2, "unlimited_runtime": True},
+                )
                 job = lease_res.get("job")
             except urllib.error.HTTPError as he:
                 if he.code == 404:

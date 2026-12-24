@@ -146,6 +146,7 @@ class WorkerDrainReq(BaseModel):
 
 class LeaseReq(BaseModel):
     protocol: int = Field(1, ge=1, le=2)
+    unlimited_runtime: bool = False
 
 
 class ReleaseReq(BaseModel):
@@ -184,7 +185,6 @@ class SubmitPathReq(WorkspaceReq):
     preferred_host: str = ""
     solver_version: str = ""
     return_mode: str = "outputs_only"
-    timeout_sec: int = 3600
 
 
 class DemoSubmitReq(WorkspaceReq):
@@ -423,7 +423,6 @@ def _issue_session_response(
     resp.set_cookie(
         key=auth.SESSION_COOKIE_NAME,
         value=raw_token,
-        max_age=auth.SESSION_TTL_SEC,
         httponly=True,
         secure=auth.secure_cookie(request),
         samesite="lax",
@@ -878,6 +877,10 @@ def api_worker_lease(worker_id: str, authenticated_id: worker_auth.WorkerId,
         )
     except db.RegistrationRequired as exc:
         raise HTTPException(404, "Worker must re-register with this Master") from exc
+    if job is not None and not (req and req.unlimited_runtime):
+        # Pre-2.9 Workers kill the solver immediately on zero and use one hour
+        # if the field is missing. Only their wire format needs a positive value.
+        job["timeout_sec"] = (1 << 53) - 1
     return {"job": job}
 
 
@@ -976,7 +979,6 @@ def api_submit_path(
         preferred_host=req.preferred_host,
         solver_version=req.solver_version,
         return_mode=return_mode,
-        timeout_sec=req.timeout_sec,
     )
     jid = int(job["job_id"])
     input_zip = None
@@ -1066,7 +1068,6 @@ async def api_submit_upload(
     preferred_host: str = Form(default=""),
     solver_version: str = Form(default=""),
     return_mode: str = Form(default="outputs_only"),
-    timeout_sec: int = Form(default=3600),
     relative_paths: str = Form(default="[]"),
     archive: UploadFile | None = File(default=None),
     files: list[UploadFile] = File(default=[]),
@@ -1120,7 +1121,6 @@ async def api_submit_upload(
         preferred_host=preferred_host,
         solver_version=solver_version,
         return_mode=ret_l,
-        timeout_sec=timeout_sec,
     )
     jid = int(job["job_id"])
     input_zip = None

@@ -111,7 +111,7 @@ def init_db() -> None:
                 req_ram_gb REAL NOT NULL DEFAULT 4.0,
                 target_host TEXT NOT NULL DEFAULT '',
                 return_mode TEXT NOT NULL DEFAULT 'outputs_only',
-                timeout_sec INTEGER NOT NULL DEFAULT 3600,
+                timeout_sec INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'QUEUED',
                 return_status TEXT NOT NULL DEFAULT 'PENDING',
                 assigned_worker_id TEXT,
@@ -244,6 +244,9 @@ def init_db() -> None:
             """UPDATE jobs SET contact_at=? WHERE contact_at IS NULL
                AND status IN ('DISPATCHED','RUNNING','STAGE_OUT')""", (time.time(),)
         )
+
+        # Keep historical records intact. Existing queued jobs run without a deadline.
+        conn.execute("UPDATE jobs SET timeout_sec=0 WHERE status='QUEUED' AND timeout_sec<>0")
 
         # Seed job_id sequence to start at 1001 for an authentic LSF look
         row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone()
@@ -588,7 +591,7 @@ def create_job(
     req_ram_gb: float,
     target_host: str,
     return_mode: str,
-    timeout_sec: int,
+    timeout_sec: int = 0,  # Accepted for older callers, never used to limit execution.
     preferred_host: str = "",
     solver_version: str = "",
     writeback_user_id: int | None = None,
@@ -640,7 +643,7 @@ def create_job(
                     max(0.5, float(req_ram_gb)),
                     target_host.strip(),
                     return_mode,
-                    max(10, int(timeout_sec)),
+                    0,
                     now,
                     preferred_host.strip(),
                     solver_version.strip(),
@@ -766,7 +769,7 @@ def lease_job_for_worker(worker_id: str, protocol: int = 1, *, allowed_ids: froz
             except OSError:
                 return None
             conn.execute(
-                """UPDATE jobs SET status='DISPATCHED', assigned_worker_id=?, assigned_worker_host=?,
+                """UPDATE jobs SET status='DISPATCHED', timeout_sec=0, assigned_worker_id=?, assigned_worker_host=?,
                        dispatched_at=?, execution_id=?, contact_at=?, blocked_worker_id='', blocked_until=NULL
                    WHERE job_id=? AND status='QUEUED' AND cancel_requested=0""",
                 (worker_id, worker["hostname"], now, execution_id, now, jid),
@@ -1480,6 +1483,15 @@ def _initialize_accounts(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE sessions SET last_seen_at = created_at")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen_at)")
 
+        # A zero expiry denotes a revocable session with no time limit. Convert
+        # only still-valid legacy sessions, without reviving expired credentials.
+        now = time.time()
+        conn.execute("DELETE FROM sessions WHERE expires_at<>0 AND expires_at<=?", (now,))
+        if "last_seen_at" in session_columns:
+            # Only releases that tracked activity imposed a 30-minute idle limit.
+            conn.execute("DELETE FROM sessions WHERE expires_at<>0 AND last_seen_at<=?", (now - 1800,))
+        conn.execute("UPDATE sessions SET expires_at=0 WHERE expires_at<>0")
+
         has_accounts = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
         admin_pass = os.environ.get("JOBQUEUE_ADMIN_PASS", "")
         if not has_accounts:
@@ -1611,7 +1623,7 @@ def get_user_by_id(user_id: int, *, include_api_token: bool = False) -> dict[str
         return _decode_user(row, include_api_token=include_api_token)
 
 
-def _credential_row(conn: sqlite3.Connection, credential: auth.Credential, now: float) -> sqlite3.Row | None:
+def _credential_row(conn: sqlite3.Connection, credential: auth.Credential) -> sqlite3.Row | None:
     if credential.kind == "api":
         return conn.execute(
             "SELECT * FROM users WHERE api_token = ? AND is_active = 1", (credential.value,),
@@ -1620,17 +1632,17 @@ def _credential_row(conn: sqlite3.Connection, credential: auth.Credential, now: 
         """
         SELECT u.*, s.last_seen_at
         FROM sessions s JOIN users u ON s.user_id = u.user_id
-        WHERE s.token_hash = ? AND s.expires_at > ? AND s.last_seen_at > ?
+        WHERE s.token_hash = ? AND s.expires_at = 0
           AND s.credentials_version = u.credentials_version AND u.is_active = 1
         """,
-        (credential.value, now, now - auth.SESSION_IDLE_SEC),
+        (credential.value,),
     ).fetchone()
 
 
 def _authorized_user(
     conn: sqlite3.Connection, credential: auth.Credential, *, admin: bool = False,
 ) -> sqlite3.Row:
-    row = _credential_row(conn, credential, time.time())
+    row = _credential_row(conn, credential)
     if row is None:
         raise AuthenticationChanged
     if admin and row["role"] != "admin":
@@ -1641,7 +1653,7 @@ def _authorized_user(
 def authenticate_user(credential: auth.Credential, *, refresh_session: bool = False) -> dict[str, Any] | None:
     with get_conn() as conn:
         now = time.time()
-        row = _credential_row(conn, credential, now)
+        row = _credential_row(conn, credential)
         if row is not None and credential.kind != "api" and refresh_session:
             cutoff = now - auth.SESSION_TOUCH_INTERVAL_SEC
             if row["last_seen_at"] <= cutoff:
@@ -1669,13 +1681,12 @@ def record_user_login_and_session(
             return None
         now = time.time()
         conn.execute("UPDATE users SET last_login_at = ? WHERE user_id = ?", (now, user_id))
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?", (now, now - auth.SESSION_IDLE_SEC))
         conn.execute(
             """
             INSERT INTO sessions(token_hash, user_id, created_at, expires_at, last_seen_at, credentials_version, user_agent)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (token_hash, user_id, now, now + auth.SESSION_TTL_SEC, now, credentials_version, user_agent[:200]),
+            (token_hash, user_id, now, 0, now, credentials_version, user_agent[:200]),
         )
         if reservation is not None:
             _release_password_attempt(conn, reservation)
